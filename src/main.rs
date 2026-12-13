@@ -82,22 +82,38 @@ fn trampoline(_args: &[OsString]) -> u8 {
 
 fn run(cli: Cli) -> anyhow::Result<i32> {
     let cwd = std::env::current_dir().context("cannot determine the current directory")?;
-    let project_arg = cli
-        .project_dir
-        .as_deref()
-        .map(|p| cwd.join(p))
-        .unwrap_or_else(|| cwd.clone());
-    let project_dir = fs::canonicalize(&project_arg)
-        .with_context(|| format!("cannot resolve project directory {}", project_arg.display()))?;
-    if !project_dir.is_dir() {
-        bail!("project path {} is not a directory", project_dir.display());
-    }
     let home = std::env::var_os("HOME")
         .filter(|h| !h.is_empty())
         .map(PathBuf::from)
         .context("$HOME is not set")?;
     if !home.is_absolute() {
         bail!("$HOME ({}) is not an absolute path", home.display());
+    }
+    let project_arg = cli
+        .project_dir
+        .as_deref()
+        .map(|p| cwd.join(p))
+        .unwrap_or_else(|| cwd.clone());
+    let mut project_dir = fs::canonicalize(&project_arg)
+        .with_context(|| format!("cannot resolve project directory {}", project_arg.display()))?;
+    if !project_dir.is_dir() {
+        bail!("project path {} is not a directory", project_dir.display());
+    }
+    // Started inside a repository without --project-dir: the project is the repository root.
+    // This widens access beyond the cwd, so say so (and how to narrow it).
+    if cli.project_dir.is_none() {
+        let canonical_home = fs::canonicalize(&home).unwrap_or_else(|_| home.clone());
+        if let Some(root) = detector::find_git_root(&project_dir, &canonical_home) {
+            if root != project_dir {
+                eprintln!(
+                    "airlock: using the git repository root {} as the project \
+                     (started in {}; pass --project-dir . to limit it to this directory)",
+                    ui::tildify(&root, &canonical_home),
+                    ui::tildify(&project_dir, &canonical_home)
+                );
+                project_dir = root;
+            }
+        }
     }
     let xdg = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from);
     let config_dir = config::config_dir(&home, xdg.as_deref());

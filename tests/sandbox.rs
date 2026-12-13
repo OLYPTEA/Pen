@@ -756,3 +756,57 @@ fn overlay_session_can_be_reviewed_later() {
         "later\n"
     );
 }
+
+#[test]
+fn started_in_a_subdirectory_the_git_root_is_the_project() {
+    let fx = fixture(); // the fixture project has a .git directory
+    let out = base_cmd(
+        &fx,
+        &["--on-exit", "apply"],
+        "/bin/sh",
+        "pwd; echo up > ../FROM_SUBDIR.md",
+    )
+    .current_dir(fx.project.join("src"))
+    .output()
+    .unwrap();
+    assert_sandboxed(&out);
+    let stdout = text(&out.stdout);
+    let stderr = text(&out.stderr);
+    assert!(stderr.contains("using the git repository root"), "{stderr}");
+    // The command still starts in the matching subdirectory of the staging view.
+    assert!(
+        stdout.lines().next().is_some_and(|l| l.ends_with("/src")),
+        "{stdout}"
+    );
+    assert_eq!(
+        fs::read_to_string(fx.project.join("FROM_SUBDIR.md")).unwrap(),
+        "up\n",
+        "{stderr}"
+    );
+}
+
+#[test]
+fn project_dir_dot_limits_the_project_to_the_cwd() {
+    let fx = fixture();
+    let out = base_cmd(
+        &fx,
+        &["--project-dir", ".", "--on-exit", "discard"],
+        "/bin/sh",
+        "ls ..",
+    )
+    .current_dir(fx.project.join("src"))
+    .output()
+    .unwrap();
+    assert_sandboxed(&out);
+    let stderr = text(&out.stderr);
+    assert!(
+        !stderr.contains("using the git repository root"),
+        "{stderr}"
+    );
+    // The parent of the staging view is Airlock's workspace dir, which is not readable.
+    assert!(
+        !text(&out.stdout).contains("README.md"),
+        "{}",
+        text(&out.stdout)
+    );
+}

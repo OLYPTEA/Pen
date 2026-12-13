@@ -6,7 +6,7 @@
 
 use std::collections::BTreeSet;
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// A build ecosystem Airlock knows how to provision.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -297,6 +297,27 @@ impl Detection {
     }
 }
 
+/// The repository root containing `start`: the nearest ancestor (or `start` itself) holding a
+/// `.git` directory or file (worktrees and submodules use a file). The search stops below
+/// `home` and never returns `home`, `/`, or anything above `home`: a dotfiles repository in
+/// `$HOME` must not turn the whole home directory into the project.
+pub fn find_git_root(start: &Path, home: &Path) -> Option<PathBuf> {
+    let inside_home = start.starts_with(home);
+    let mut dir = start;
+    loop {
+        if dir == home || dir.parent().is_none() {
+            return None;
+        }
+        if dir.join(".git").symlink_metadata().is_ok() {
+            return Some(dir.to_path_buf());
+        }
+        dir = dir.parent()?;
+        if inside_home && !dir.starts_with(home) {
+            return None;
+        }
+    }
+}
+
 /// Directories never inspected for ecosystem markers (vendored or generated trees).
 const SKIP_DETECT: &[&str] = &["node_modules", "target", "vendor", "dist", "build"];
 
@@ -349,6 +370,36 @@ mod tests {
         let d = detect(dir.path(), None);
         assert_eq!(d.ecosystems, [Ecosystem::Rust, Ecosystem::Node]);
         assert!(d.agent.is_none());
+    }
+
+    #[test]
+    fn git_root_is_found_from_a_subdirectory_but_never_home() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let repo = home.join("code/repo");
+        let deep = repo.join("src/a/b");
+        fs::create_dir_all(&deep).unwrap();
+        fs::create_dir(repo.join(".git")).unwrap();
+        assert_eq!(find_git_root(&deep, &home), Some(repo.clone()));
+        assert_eq!(find_git_root(&repo, &home), Some(repo.clone()));
+
+        // A worktree/submodule marks its root with a `.git` file.
+        let sub = repo.join("vendor/sub");
+        fs::create_dir_all(sub.join("x")).unwrap();
+        fs::write(sub.join(".git"), "gitdir: ../../.git/modules/sub").unwrap();
+        assert_eq!(find_git_root(&sub.join("x"), &home), Some(sub));
+
+        // A dotfiles repository in $HOME is never the project.
+        fs::create_dir(home.join(".git")).unwrap();
+        let loose = home.join("notes/today");
+        fs::create_dir_all(&loose).unwrap();
+        assert_eq!(find_git_root(&loose, &home), None);
+        assert_eq!(find_git_root(&home, &home), None);
+
+        // Outside $HOME, the filesystem root is never returned.
+        let outside = dir.path().join("srv/data");
+        fs::create_dir_all(&outside).unwrap();
+        assert_eq!(find_git_root(&outside, &home), None);
     }
 
     #[test]

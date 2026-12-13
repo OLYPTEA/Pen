@@ -88,6 +88,13 @@ child gets its own rule, recursively. Consequences:
 These splits only matter in `--direct` mode. In the default transactional mode the sandboxed
 project dir is the staging copy, which never contains denied files and is not split at all.
 
+### Project root
+
+Without `--project-dir`, the project is the nearest ancestor of the cwd containing `.git`
+(directory or file), else the cwd itself. The search never returns `$HOME`, `/`, or anything
+above `$HOME` (dotfiles repos). Widening beyond the cwd is announced on stderr;
+`--project-dir .` restricts the project to the cwd.
+
 ### Transactional workspace (default; `--direct` disables it)
 
 - Staging copy at a stable per-project path `~/.cache/airlock/workspaces/<fnv(project)>/<name>`
