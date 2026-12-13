@@ -348,7 +348,9 @@ fn no_net_blocks_sockets() {
     assert_access_denied(&blocked, "unused-sentinel");
 
     // With --net unrestricted the same attempt reaches the network stack (refused by the port).
-    let open = airlock_cmd(&fx, &["--net", "unrestricted"], "/bin/bash", script).output().unwrap();
+    let open = airlock_cmd(&fx, &["--net", "unrestricted"], "/bin/bash", script)
+        .output()
+        .unwrap();
     assert_sandboxed(&open);
     let stderr = text(&open.stderr);
     assert!(
@@ -575,8 +577,17 @@ fn proxy_allows_listed_domains_and_refuses_others() {
     assert_sandboxed(&out);
     let stdout = text(&out.stdout);
     let stderr = text(&out.stderr);
-    assert!(stdout.starts_with("200"), "allowed domain failed:\n{stdout}\n{stderr}");
-    assert!(stderr.contains("403"), "refused domain not reported by curl:\n{stderr}");
-    assert!(stderr.contains("network allowed: example.com (1)"), "{stderr}");
+    assert!(
+        stdout.starts_with("200"),
+        "allowed domain failed:\n{stdout}\n{stderr}"
+    );
+    assert!(
+        stderr.contains("403"),
+        "refused domain not reported by curl:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("network allowed: example.com (1)"),
+        "{stderr}"
+    );
     assert!(stderr.contains("example.org x1"), "{stderr}");
 }
