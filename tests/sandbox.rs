@@ -704,9 +704,18 @@ fn overlay_keeps_the_working_subdirectory_and_blocks_protected_writes() {
         return;
     }
     let fx = fixture();
+    // Started from a subdirectory: the project is the cwd unless --project-dir says otherwise.
+    let project = fx.project.display().to_string();
     let out = base_cmd(
         &fx,
-        &["--workspace", "overlay", "--on-exit", "apply"],
+        &[
+            "--project-dir",
+            &project,
+            "--workspace",
+            "overlay",
+            "--on-exit",
+            "apply",
+        ],
         "/bin/sh",
         "pwd; echo evil > ../.git/hooks/pre-commit && echo HOOK-WRITTEN; echo ok > here.txt",
     )
