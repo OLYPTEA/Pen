@@ -708,20 +708,27 @@ fn overlay_keeps_the_working_subdirectory_and_blocks_protected_writes() {
         &fx,
         &["--workspace", "overlay", "--on-exit", "apply"],
         "/bin/sh",
-        "pwd; echo evil > ../.git/hooks/pre-commit; echo ok > here.txt",
+        "pwd; echo evil > ../.git/hooks/pre-commit && echo HOOK-WRITTEN; echo ok > here.txt",
     )
     .current_dir(fx.project.join("src"))
     .output()
     .unwrap();
     assert_sandboxed(&out);
+    let stdout = text(&out.stdout);
+    let stderr = text(&out.stderr);
+    let report = format!("stdout:\n{stdout}\nstderr:\n{stderr}");
     assert!(
-        text(&out.stdout).trim_end().ends_with("/src"),
-        "{}",
-        text(&out.stdout)
+        stdout.lines().next().is_some_and(|l| l.ends_with("/src")),
+        "{report}"
     );
-    assert!(fx.project.join("src/here.txt").exists());
-    assert!(!fx.project.join(".git/hooks/pre-commit").exists());
-    assert!(text(&out.stderr).contains("blocked, never applied"));
+    assert!(fx.project.join("src/here.txt").exists(), "{report}");
+    assert!(
+        !fx.project.join(".git/hooks/pre-commit").exists(),
+        "{report}"
+    );
+    // The write itself succeeds inside the overlay; it is the apply step that refuses it.
+    assert!(stdout.contains("HOOK-WRITTEN"), "{report}");
+    assert!(stderr.contains("blocked, never applied"), "{report}");
 }
 
 #[cfg(target_os = "linux")]
