@@ -1,1 +1,0 @@
-{"rustc":8891013984288978370,"features":"","declared_features":"","target":0,"profile":0,"path":0,"deps":[[8056338466276467234,"build_script_build",false,4780601684675496204]],"local":[{"RerunIfChanged":{"output":"x86_64-apple-darwin\\debug\\build\\getrandom-c694da4e4065be7e\\output","paths":["build.rs"]}}],"rustflags":[],"config":0,"compile_kind":0}
