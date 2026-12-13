@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use clap::{Parser, ValueEnum};
 
-use crate::config::NetMode;
+use crate::config::{NetMode, WorkspaceMode};
 
 /// What to do with the staging workspace when the command exits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -27,6 +27,7 @@ pub enum OnExit {
 ///   airlock claude
 ///   airlock --no-net -- codex exec "fix the tests"
 ///   airlock --dry-run gemini
+///   airlock --review
 #[derive(Debug, Parser)]
 #[command(name = "airlock", version, verbatim_doc_comment)]
 pub struct Cli {
@@ -34,9 +35,18 @@ pub struct Cli {
     #[arg(long)]
     pub dry_run: bool,
 
+    /// Review (apply, diff or discard) the workspace a previous session kept, then exit.
+    #[arg(long, conflicts_with_all = ["command", "dry_run", "direct", "discard_pending"])]
+    pub review: bool,
+
     /// Let the command modify the project directly instead of a staging copy.
     #[arg(long)]
     pub direct: bool,
+
+    /// How to build the staging workspace: `auto` (overlay on Linux when possible, else copy),
+    /// `copy`, or `overlay`.
+    #[arg(long, value_enum, value_name = "MODE", conflicts_with = "direct")]
+    pub workspace: Option<WorkspaceMode>,
 
     /// What to do with the staging copy's changes when the command exits.
     #[arg(long, value_enum, default_value_t = OnExit::Prompt, value_name = "ACTION")]
@@ -89,7 +99,7 @@ pub struct Cli {
     /// The command to run, followed by its arguments.
     #[arg(
         value_name = "COMMAND",
-        required_unless_present = "init",
+        required_unless_present_any = ["init", "review"],
         trailing_var_arg = true,
         num_args = 1..
     )]
@@ -124,6 +134,19 @@ mod tests {
         assert!(parse(&[]).is_err());
         assert!(parse(&["--init"]).unwrap().init);
         assert!(parse(&["--init", "claude"]).is_err());
+    }
+
+    #[test]
+    fn review_needs_no_command_and_takes_on_exit() {
+        let cli = parse(&["--review", "--on-exit", "apply"]).unwrap();
+        assert!(cli.review);
+        assert_eq!(cli.on_exit, OnExit::Apply);
+        assert!(parse(&["--review", "claude"]).is_err());
+        assert!(parse(&["--workspace", "overlay", "--direct", "claude"]).is_err());
+        assert_eq!(
+            parse(&["--workspace", "copy", "claude"]).unwrap().workspace,
+            Some(WorkspaceMode::Copy)
+        );
     }
 
     #[test]

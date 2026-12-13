@@ -505,6 +505,7 @@ pub fn resolve(inp: &PolicyInput<'_>) -> Result<Resolved, PolicyError> {
             },
         },
         limits,
+        overlay: None,
     };
     Ok(Resolved { policy, notes })
 }

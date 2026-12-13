@@ -591,3 +591,152 @@ fn proxy_allows_listed_domains_and_refuses_others() {
     );
     assert!(stderr.contains("example.org x1"), "{stderr}");
 }
+
+// ---------------------------------------------------------------------------------------------
+// Reviewing a kept workspace later
+// ---------------------------------------------------------------------------------------------
+
+fn airlock_review(fx: &Fixture, flags: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_airlock"))
+        .arg("--review")
+        .args(flags)
+        .current_dir(&fx.project)
+        .env("HOME", &fx.home)
+        .env("XDG_CONFIG_HOME", fx.home.join(".config"))
+        .env("XDG_CACHE_HOME", fx.home.join(".cache"))
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn review_applies_a_kept_workspace() {
+    let fx = fixture();
+    // No terminal: the session keeps its changes for later.
+    let out = airlock_tx(&fx, &[], "echo later > LATER.md && echo more >> README.md");
+    assert_sandboxed(&out);
+    assert!(text(&out.stderr).contains("kept the staging copy"));
+    assert!(!fx.project.join("LATER.md").exists());
+
+    let review = airlock_review(&fx, &["--on-exit", "apply"]);
+    assert!(review.status.success(), "{}", text(&review.stderr));
+    let stderr = text(&review.stderr);
+    assert!(stderr.contains("A LATER.md"), "{stderr}");
+    assert_eq!(
+        fs::read_to_string(fx.project.join("LATER.md")).unwrap(),
+        "later\n"
+    );
+    assert!(fs::read_to_string(fx.project.join("README.md"))
+        .unwrap()
+        .ends_with("more\n"));
+    assert_eq!(workspace_count(&fx), 0);
+}
+
+#[test]
+fn review_can_discard_a_kept_workspace() {
+    let fx = fixture();
+    airlock_tx(&fx, &[], "echo x > X.md");
+    let review = airlock_review(&fx, &["--on-exit", "discard"]);
+    assert!(review.status.success(), "{}", text(&review.stderr));
+    assert!(!fx.project.join("X.md").exists());
+    assert_eq!(workspace_count(&fx), 0);
+}
+
+#[test]
+fn review_without_a_pending_workspace_fails() {
+    let fx = fixture();
+    let review = airlock_review(&fx, &[]);
+    assert_eq!(review.status.code(), Some(125));
+    assert!(text(&review.stderr).contains("no pending workspace"));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Overlay workspace (Linux; needs unprivileged user namespaces, opt in with AIRLOCK_TEST_OVERLAY)
+// ---------------------------------------------------------------------------------------------
+
+#[cfg(target_os = "linux")]
+fn overlay_tests_enabled() -> bool {
+    let on = std::env::var_os("AIRLOCK_TEST_OVERLAY").is_some();
+    if !on {
+        eprintln!("skipping: set AIRLOCK_TEST_OVERLAY=1 on a host that allows user namespaces");
+    }
+    on
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn overlay_workspace_end_to_end() {
+    if !overlay_tests_enabled() {
+        return;
+    }
+    let fx = fixture();
+    let out = airlock_tx(
+        &fx,
+        &["--workspace", "overlay", "--on-exit", "apply"],
+        &format!("{EDIT_SCRIPT}; ls -a; cat .env; cat sub/.env.local; pwd"),
+    );
+    assert_sandboxed(&out);
+    let stdout = text(&out.stdout);
+    let stderr = text(&out.stderr);
+    assert!(stderr.contains("airlock: changes  overlay at"), "{stderr}");
+    assert!(!stdout.contains(".env"), "denied file visible:\n{stdout}");
+    assert!(!stdout.contains(ENV_SENTINEL) && !stdout.contains(NESTED_SENTINEL));
+    assert!(stdout.contains(".cache/airlock/workspaces"), "{stdout}");
+    assert_eq!(
+        fs::read_to_string(fx.project.join("NEW.md")).unwrap(),
+        "new\n"
+    );
+    assert!(!fx.project.join("src/lib.rs").exists());
+    assert_eq!(
+        fs::read_to_string(fx.project.join("d/e/f.txt")).unwrap(),
+        "f\n"
+    );
+    assert_eq!(
+        fs::read_to_string(fx.project.join(".env")).unwrap(),
+        ENV_SENTINEL
+    );
+    assert_eq!(workspace_count(&fx), 0);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn overlay_keeps_the_working_subdirectory_and_blocks_protected_writes() {
+    if !overlay_tests_enabled() {
+        return;
+    }
+    let fx = fixture();
+    let out = base_cmd(
+        &fx,
+        &["--workspace", "overlay", "--on-exit", "apply"],
+        "/bin/sh",
+        "pwd; echo evil > ../.git/hooks/pre-commit; echo ok > here.txt",
+    )
+    .current_dir(fx.project.join("src"))
+    .output()
+    .unwrap();
+    assert_sandboxed(&out);
+    assert!(
+        text(&out.stdout).trim_end().ends_with("/src"),
+        "{}",
+        text(&out.stdout)
+    );
+    assert!(fx.project.join("src/here.txt").exists());
+    assert!(!fx.project.join(".git/hooks/pre-commit").exists());
+    assert!(text(&out.stderr).contains("blocked, never applied"));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn overlay_session_can_be_reviewed_later() {
+    if !overlay_tests_enabled() {
+        return;
+    }
+    let fx = fixture();
+    let out = airlock_tx(&fx, &["--workspace", "overlay"], "echo later > LATER.md");
+    assert_sandboxed(&out);
+    let review = airlock_review(&fx, &["--on-exit", "apply"]);
+    assert!(review.status.success(), "{}", text(&review.stderr));
+    assert_eq!(
+        fs::read_to_string(fx.project.join("LATER.md")).unwrap(),
+        "later\n"
+    );
+}

@@ -100,7 +100,17 @@ project dir is the staging copy, which never contains denied files and is not sp
 - Apply: skips anything the user changed during the session (conflict) and never writes
   through a symlink in the real project; backs up before overwriting/deleting; any I/O failure
   rolls everything back. Conflicts keep the workspace so nothing is lost.
-- `--on-exit prompt|apply|discard`; without a terminal, `prompt` keeps the workspace.
+- `--on-exit prompt|apply|discard`; without a terminal, `prompt` keeps the workspace, and
+  `airlock --review` (same `--on-exit` choices) resumes it later. State lives in
+  `<workspace>/.airlock/{state.toml,baseline}`, outside the sandbox's reach.
+- Layouts (`--workspace auto|copy|overlay`, `[workspace] mode`): `copy` everywhere; `overlay` on
+  Linux: the trampoline enters a private user+mount namespace (uid/gid mapped to themselves),
+  mounts overlayfs (`userxattr`; lower = real project, upper/work in `.airlock/`) at the
+  staging path, bind-mounts passthrough dirs, then plans Landlock on the overlay. Denied files
+  are hidden by whiteouts pre-created in `upper`; changes are read from `upper` (files,
+  whiteouts, `user.overlay.opaque` dirs). `auto` probes overlay in a child process and falls
+  back to `copy` (Ubuntu >= 23.10 restricts unprivileged userns via AppArmor). The fallback only
+  costs speed, never isolation.
 
 ## Security invariants — do not break
 

@@ -1,35 +1,54 @@
 //! Transactional workspace.
 //!
-//! The agent never touches the real project. Airlock copies it into a staging directory
-//! (copy-on-write where the filesystem supports it: `std::fs::copy` uses `fclonefileat` on APFS
-//! and `copy_file_range`, which reflinks on btrfs/XFS), leaving out every denied file, and
-//! sandboxes the agent there. Afterwards the staging tree is compared with a baseline recorded
-//! at copy time, and the user applies or discards the changes.
+//! The agent never touches the real project. It works on a staging view that never contains
+//! denied files; afterwards that view is compared with a baseline recorded at session start, and
+//! the user applies or discards the changes (now, or later with `airlock --review`).
 //!
-//! Safety properties:
-//! - Denied files are never copied in, and changes to denied or protected paths are never
-//!   applied back; they are reported as blocked.
+//! Two layouts produce the staging view:
+//! - **copy**: a copy of the project (copy-on-write where the filesystem supports it:
+//!   `std::fs::copy` uses `fclonefileat` on APFS and `copy_file_range`, which reflinks on
+//!   btrfs/XFS). Works everywhere.
+//! - **overlay** (Linux): the Linux trampoline mounts overlayfs in a private user+mount
+//!   namespace, the real project as the read-only lower layer and `upper` taking every write.
+//!   Nothing is copied up front; denied files are hidden by whiteouts pre-created in `upper`.
+//!   Changes are read back from `upper` (files, whiteouts, opaque directories).
+//!
+//! Safety properties (both layouts):
+//! - Denied files are never visible to the command, and changes to denied or protected paths are
+//!   never applied back; they are reported as blocked.
 //! - Apply never writes through a symlink inside the real project, and skips any file the user
 //!   changed while the session ran (conflict) instead of overwriting it.
 //! - Every overwritten or deleted file is backed up first; if apply fails midway, everything it
 //!   already did is rolled back.
-//! - Top-level passthrough dirs (`node_modules`, `target`, …) are symlinked, not copied: writes
+//! - Top-level passthrough dirs (`node_modules`, `target`, …) map to the real directories: writes
 //!   to them are immediate and *not* transactional.
 //!
-//! The workspace lives at a stable per-project path, so agents that key their memory by
-//! working directory keep it across sessions. Its existence doubles as a session lock.
+//! On-disk layout (`root` is stable per project, so agents keyed by working directory keep their
+//! memory, and its existence doubles as the session lock):
+//!
+//! ```text
+//! root/<project-name>/     staging copy, or the overlay mount point
+//! root/.airlock/state.toml workspace metadata (for --review)
+//! root/.airlock/baseline   per-entry baseline (paths hex-encoded)
+//! root/.airlock/upper|work overlay layers
+//! root/.airlock/backup     files saved during apply
+//! ```
+//! None of `root/.airlock` is reachable from inside the sandbox.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::fs;
 use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::UNIX_EPOCH;
 
+use serde::{Deserialize, Serialize};
 use similar::{ChangeTag, TextDiff};
 use thiserror::Error;
 
 use crate::config::{fnv1a, glob_match};
+use crate::sandbox::linux::is_whiteout;
 
 /// Top-level directories linked (not copied) into the staging workspace by default.
 pub const DEFAULT_PASSTHROUGH: &[&str] = &["node_modules", "target", ".venv", "venv"];
@@ -37,13 +56,22 @@ pub const DEFAULT_PASSTHROUGH: &[&str] = &["node_modules", "target", ".venv", "v
 /// Files larger than this are not diffed line by line.
 const MAX_DIFF_BYTES: u64 = 2 * 1024 * 1024;
 
+const INTERNAL_DIR: &str = ".airlock";
+const STATE_FILE: &str = "state.toml";
+const BASELINE_FILE: &str = "baseline";
+const STATE_VERSION: u32 = 1;
+
 #[derive(Debug, Error)]
 pub enum WorkspaceError {
     #[error(
-        "a staging workspace from a previous session still exists at {0}; salvage anything you \
-         need from it, then re-run with --discard-pending to delete it"
+        "a staging workspace from a previous session still exists at {0}; review it with \
+         `airlock --review`, or start over with --discard-pending"
     )]
     Pending(PathBuf),
+    #[error("no pending workspace for this project (looked for {0})")]
+    NoPending(PathBuf),
+    #[error("workspace state is unreadable or corrupt: {0}")]
+    State(String),
     #[error("{context}: {source}")]
     Io {
         context: String,
@@ -61,16 +89,16 @@ fn io_err(context: impl Into<String>) -> impl FnOnce(io::Error) -> WorkspaceErro
     move |source| WorkspaceError::Io { context, source }
 }
 
-/// What may and may not cross between the real project and the staging copy.
-#[derive(Debug, Clone, Default)]
+/// What may and may not cross between the real project and the staging view.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Rules {
-    /// Absolute paths never copied in nor applied back.
+    /// Absolute paths never made visible nor applied back.
     pub deny: Vec<PathBuf>,
-    /// File-name globs never copied in nor applied back (any path component).
+    /// File-name globs never made visible nor applied back (any path component).
     pub deny_patterns: Vec<String>,
-    /// Absolute paths copied in but never applied back.
+    /// Absolute paths visible but never applied back.
     pub protect: Vec<PathBuf>,
-    /// Top-level directory names linked instead of copied.
+    /// Top-level directory names mapped to the real directories instead of staged.
     pub passthrough: Vec<String>,
 }
 
@@ -93,6 +121,19 @@ impl Rules {
                 .to_str()
                 .is_some_and(|name| self.passthrough.iter().any(|p| p == name))
     }
+}
+
+/// Which layout to build.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LayoutKind {
+    Copy,
+    Overlay,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Layout {
+    Copy,
+    Overlay { upper: PathBuf, work: PathBuf },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -118,15 +159,23 @@ fn kind_of(ft: fs::FileType) -> Option<EntryKind> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Stamp {
     len: u64,
-    mtime: Option<SystemTime>,
+    /// Nanoseconds since the Unix epoch (negative before it).
+    mtime: Option<i128>,
     mode: u32,
 }
 
 impl Stamp {
     fn of(meta: &fs::Metadata) -> Stamp {
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| match t.duration_since(UNIX_EPOCH) {
+                Ok(d) => i128::try_from(d.as_nanos()).ok(),
+                Err(e) => i128::try_from(e.duration().as_nanos()).ok().map(|n| -n),
+            });
         Stamp {
             len: meta.len(),
-            mtime: meta.modified().ok(),
+            mtime,
             mode: mode_of(meta),
         }
     }
@@ -156,12 +205,35 @@ fn make_symlink(_target: &Path, _link: &Path) -> io::Result<()> {
     ))
 }
 
-#[derive(Debug, Clone)]
+#[cfg(target_os = "linux")]
+fn make_whiteout(path: &Path) -> io::Result<()> {
+    crate::sandbox::linux::make_whiteout(path)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn make_whiteout(_path: &Path) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "overlay workspaces are Linux-only",
+    ))
+}
+
+#[cfg(target_os = "linux")]
+fn is_opaque(dir: &Path) -> bool {
+    crate::sandbox::linux::is_opaque_dir(dir)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn is_opaque(_dir: &Path) -> bool {
+    false
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct Entry {
     kind: EntryKind,
     /// State of the real file when the session started (conflict detection).
     real: Stamp,
-    /// State of the staged copy right after copying (change detection).
+    /// State of the staged copy right after copying (copy layout change detection).
     staged: Stamp,
     link: Option<PathBuf>,
 }
@@ -236,21 +308,24 @@ enum Undo {
 
 #[derive(Debug)]
 pub struct Workspace {
-    /// Per-project directory holding the staging copy and apply backups.
+    /// Per-project directory holding the staging view and Airlock's bookkeeping.
     pub root: PathBuf,
-    /// The copy the agent works in.
+    /// What the command sees as its project: a copy, or the overlay mount point.
     pub staging: PathBuf,
     /// The real project.
     pub project: PathBuf,
+    pub layout: Layout,
     rules: Rules,
     baseline: BTreeMap<PathBuf, Entry>,
-    /// Project-relative paths left out because they are denied.
+    /// Project-relative paths hidden from the command because they are denied.
     pub excluded: Vec<PathBuf>,
-    /// Real directories linked into the staging copy (writable, not transactional).
+    /// Real directories mapped into the staging view (writable, not transactional).
     pub passthrough: Vec<PathBuf>,
-    /// Entries not copied: unreadable files, sockets, FIFOs, devices.
+    /// Entries not staged: unreadable files, sockets, FIFOs, devices.
     pub skipped: Vec<PathBuf>,
-    pub files_copied: u64,
+    /// Entries recorded in the baseline.
+    pub entries: u64,
+    /// Bytes copied (copy layout only).
     pub bytes_copied: u64,
 }
 
@@ -263,13 +338,14 @@ pub fn root_for(cache_dir: &Path, project: &Path) -> PathBuf {
 }
 
 impl Workspace {
-    /// Create the staging copy of `project`. Fails with [`WorkspaceError::Pending`] if a previous
+    /// Build the staging view of `project`. Fails with [`WorkspaceError::Pending`] if a previous
     /// session left its workspace behind, unless `discard_pending` is set.
     pub fn create(
         project: &Path,
         cache_dir: &Path,
         rules: Rules,
         discard_pending: bool,
+        kind: LayoutKind,
     ) -> Result<Workspace, WorkspaceError> {
         let root = root_for(cache_dir, project);
         if fs::symlink_metadata(&root).is_ok() {
@@ -299,34 +375,52 @@ impl Workspace {
                 return Err(io_err(format!("cannot resolve {}", root.display()))(e));
             }
         };
-        let name = project
-            .file_name()
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("project"));
-        let staging = root.join(name);
         let mut ws = Workspace {
+            staging: root.join(staging_name(project)),
+            layout: match kind {
+                LayoutKind::Copy => Layout::Copy,
+                LayoutKind::Overlay => Layout::Overlay {
+                    upper: root.join(INTERNAL_DIR).join("upper"),
+                    work: root.join(INTERNAL_DIR).join("work"),
+                },
+            },
             root,
-            staging,
             project: project.to_path_buf(),
             rules,
             baseline: BTreeMap::new(),
             excluded: Vec::new(),
             passthrough: Vec::new(),
             skipped: Vec::new(),
-            files_copied: 0,
+            entries: 0,
             bytes_copied: 0,
         };
-        if let Err(e) = fs::create_dir(&ws.staging)
-            .map_err(io_err(format!("cannot create {}", ws.staging.display())))
-            .and_then(|()| ws.populate())
-        {
+        if let Err(e) = ws.build() {
             let _ = remove_tree(&ws.root);
             return Err(e);
         }
         Ok(ws)
     }
 
+    fn build(&mut self) -> Result<(), WorkspaceError> {
+        let internal = self.root.join(INTERNAL_DIR);
+        for dir in [&internal, &self.staging] {
+            fs::create_dir(dir).map_err(io_err(format!("cannot create {}", dir.display())))?;
+        }
+        if let Layout::Overlay { upper, work } = &self.layout {
+            for dir in [upper, work] {
+                fs::create_dir(dir).map_err(io_err(format!("cannot create {}", dir.display())))?;
+            }
+        }
+        self.populate()?;
+        self.save()
+    }
+
+    /// Walk the real project: record the baseline and stage (copy layout) or hide (overlay).
     fn populate(&mut self) -> Result<(), WorkspaceError> {
+        let overlay_upper = match &self.layout {
+            Layout::Copy => None,
+            Layout::Overlay { upper, .. } => Some(upper.clone()),
+        };
         let mut stack = vec![PathBuf::new()];
         while let Some(rel_dir) = stack.pop() {
             let src_dir = self.project.join(&rel_dir);
@@ -346,13 +440,32 @@ impl Workspace {
                 let meta = fs::symlink_metadata(&src)
                     .map_err(io_err(format!("cannot stat {}", src.display())))?;
 
-                if cfg!(unix) && self.rules.is_passthrough(&rel) && meta.is_dir() {
-                    make_symlink(&src, &dst)
-                        .map_err(io_err(format!("cannot link {}", dst.display())))?;
-                    self.passthrough.push(src);
-                    continue;
+                if self.rules.is_passthrough(&rel) && meta.is_dir() {
+                    match overlay_upper {
+                        // Bind-mounted by the trampoline.
+                        Some(_) => {
+                            self.passthrough.push(src);
+                            continue;
+                        }
+                        None if cfg!(unix) => {
+                            make_symlink(&src, &dst)
+                                .map_err(io_err(format!("cannot link {}", dst.display())))?;
+                            self.passthrough.push(src);
+                            continue;
+                        }
+                        None => {}
+                    }
                 }
                 if self.rules.denied(&src, &rel) {
+                    if let Some(upper) = &overlay_upper {
+                        let hide = upper.join(&rel);
+                        if let Some(parent) = hide.parent() {
+                            fs::create_dir_all(parent)
+                                .map_err(io_err(format!("cannot create {}", parent.display())))?;
+                        }
+                        make_whiteout(&hide)
+                            .map_err(io_err(format!("cannot hide {}", rel.display())))?;
+                    }
                     self.excluded.push(rel);
                     continue;
                 }
@@ -360,59 +473,92 @@ impl Workspace {
                     self.skipped.push(rel);
                     continue;
                 };
-                let link = match kind {
+                let real = Stamp::of(&meta);
+                let mut staged = real;
+                let mut link = None;
+                match kind {
                     EntryKind::Dir => {
-                        fs::create_dir(&dst)
-                            .map_err(io_err(format!("cannot create {}", dst.display())))?;
+                        if overlay_upper.is_none() {
+                            fs::create_dir(&dst)
+                                .map_err(io_err(format!("cannot create {}", dst.display())))?;
+                        }
                         stack.push(rel.clone());
-                        None
                     }
-                    EntryKind::File => match fs::copy(&src, &dst) {
-                        Ok(n) => {
-                            self.files_copied += 1;
-                            self.bytes_copied += n;
-                            None
+                    EntryKind::File => {
+                        if overlay_upper.is_none() {
+                            match fs::copy(&src, &dst) {
+                                Ok(n) => self.bytes_copied += n,
+                                Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                                    self.skipped.push(rel);
+                                    continue;
+                                }
+                                Err(e) => {
+                                    return Err(io_err(format!("cannot copy {}", src.display()))(e))
+                                }
+                            }
                         }
-                        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
-                            self.skipped.push(rel);
-                            continue;
-                        }
-                        Err(e) => return Err(io_err(format!("cannot copy {}", src.display()))(e)),
-                    },
+                    }
                     EntryKind::Symlink => {
                         let target = fs::read_link(&src)
                             .map_err(io_err(format!("cannot read link {}", src.display())))?;
-                        match make_symlink(&target, &dst) {
-                            Ok(()) => Some(target),
-                            Err(e) if e.kind() == io::ErrorKind::Unsupported => {
-                                self.skipped.push(rel);
-                                continue;
-                            }
-                            Err(e) => {
-                                return Err(io_err(format!("cannot link {}", dst.display()))(e))
+                        if overlay_upper.is_none() {
+                            match make_symlink(&target, &dst) {
+                                Ok(()) => {}
+                                Err(e) if e.kind() == io::ErrorKind::Unsupported => {
+                                    self.skipped.push(rel);
+                                    continue;
+                                }
+                                Err(e) => {
+                                    return Err(io_err(format!("cannot link {}", dst.display()))(e))
+                                }
                             }
                         }
+                        link = Some(target);
                     }
-                };
-                let staged = fs::symlink_metadata(&dst)
-                    .map_err(io_err(format!("cannot stat {}", dst.display())))?;
+                }
+                if overlay_upper.is_none() {
+                    staged = Stamp::of(
+                        &fs::symlink_metadata(&dst)
+                            .map_err(io_err(format!("cannot stat {}", dst.display())))?,
+                    );
+                }
                 self.baseline.insert(
                     rel,
                     Entry {
                         kind,
-                        real: Stamp::of(&meta),
-                        staged: Stamp::of(&staged),
+                        real,
+                        staged,
                         link,
                     },
                 );
             }
         }
         self.excluded.sort();
+        self.entries = self.baseline.len() as u64;
         Ok(())
     }
 
-    /// Compare the staging copy with the baseline.
+    /// Where the staged version of `rel` lives on disk (outside any namespace).
+    fn staged_path(&self, rel: &Path) -> PathBuf {
+        match &self.layout {
+            Layout::Copy => self.staging.join(rel),
+            Layout::Overlay { upper, .. } => upper.join(rel),
+        }
+    }
+
+    /// Compare the staging view with the baseline.
     pub fn changes(&self) -> Result<Vec<Change>, WorkspaceError> {
+        let mut out = match &self.layout {
+            Layout::Copy => self.copy_changes()?,
+            Layout::Overlay { upper, .. } => self.overlay_changes(upper)?,
+        };
+        out.sort_by(|a, b| a.rel.cmp(&b.rel));
+        out.dedup_by(|a, b| a.rel == b.rel);
+        self.annotate(&mut out);
+        Ok(out)
+    }
+
+    fn copy_changes(&self) -> Result<Vec<Change>, WorkspaceError> {
         let mut out = Vec::new();
         let mut seen = BTreeSet::new();
         let mut stack = vec![PathBuf::new()];
@@ -436,14 +582,12 @@ impl Workspace {
                         continue;
                     }
                     if meta.is_dir() {
-                        let mut c = Change::new(rel, ChangeKind::Created, EntryKind::Dir);
-                        c.bulk = true;
-                        out.push(c);
+                        out.push(bulk_dir(rel));
                         continue;
                     }
                 }
 
-                // Sockets/FIFOs created by the agent are never applied.
+                // Sockets/FIFOs created by the command are never applied.
                 let Some(kind) = kind_of(meta.file_type()) else {
                     continue;
                 };
@@ -455,15 +599,12 @@ impl Workspace {
                         }
                         out.push(Change::new(rel, ChangeKind::Created, kind));
                     }
-                    Some(base) if base.kind != kind => {
-                        let mut c = Change::new(rel, ChangeKind::Modified, kind);
-                        c.blocked = Some(Blocked::TypeChange);
-                        out.push(c);
-                    }
+                    Some(base) if base.kind != kind => out.push(type_change(rel, kind)),
                     Some(base) => match kind {
                         EntryKind::Dir => stack.push(rel),
                         EntryKind::File => {
-                            if self.file_changed(&rel, base, &meta)? {
+                            let now = Stamp::of(&meta);
+                            if now != base.staged && self.content_changed(&rel, base, &meta)? {
                                 out.push(Change::new(rel, ChangeKind::Modified, kind));
                             }
                         }
@@ -481,25 +622,107 @@ impl Workspace {
                 out.push(Change::new(rel.clone(), ChangeKind::Deleted, base.kind));
             }
         }
-        out.sort_by(|a, b| a.rel.cmp(&b.rel));
-        self.annotate(&mut out);
         Ok(out)
     }
 
-    fn file_changed(
+    /// Read changes from the overlay's upper layer: regular entries are creations or
+    /// modifications, whiteouts are deletions, opaque directories replace their lower contents.
+    fn overlay_changes(&self, upper: &Path) -> Result<Vec<Change>, WorkspaceError> {
+        let excluded: BTreeSet<&PathBuf> = self.excluded.iter().collect();
+        let mut out = Vec::new();
+        let mut stack = vec![PathBuf::new()];
+        while let Some(rel_dir) = stack.pop() {
+            let dir = upper.join(&rel_dir);
+            if self.baseline.contains_key(&rel_dir) && is_opaque(&dir) {
+                // Everything the lower layer had below here is gone unless re-created.
+                for (rel, base) in self.descendants(&rel_dir) {
+                    if fs::symlink_metadata(upper.join(rel)).is_err() {
+                        out.push(Change::new(rel.clone(), ChangeKind::Deleted, base.kind));
+                    }
+                }
+            }
+            let entries =
+                fs::read_dir(&dir).map_err(io_err(format!("cannot list {}", dir.display())))?;
+            for entry in entries {
+                let entry = entry.map_err(io_err(format!("cannot list {}", dir.display())))?;
+                let rel = rel_dir.join(entry.file_name());
+                let path = upper.join(&rel);
+                let meta = fs::symlink_metadata(&path)
+                    .map_err(io_err(format!("cannot stat {}", path.display())))?;
+
+                if is_whiteout(&meta) {
+                    if excluded.contains(&rel) {
+                        continue; // our own hiding of a denied file
+                    }
+                    if let Some(base) = self.baseline.get(&rel) {
+                        out.push(Change::new(rel.clone(), ChangeKind::Deleted, base.kind));
+                        for (child, child_base) in self.descendants(&rel) {
+                            out.push(Change::new(
+                                child.clone(),
+                                ChangeKind::Deleted,
+                                child_base.kind,
+                            ));
+                        }
+                    }
+                    continue;
+                }
+                if self.rules.is_passthrough(&rel)
+                    && !self.baseline.contains_key(&rel)
+                    && meta.is_dir()
+                {
+                    out.push(bulk_dir(rel));
+                    continue;
+                }
+                let Some(kind) = kind_of(meta.file_type()) else {
+                    continue;
+                };
+                match self.baseline.get(&rel) {
+                    None => {
+                        if kind == EntryKind::Dir {
+                            stack.push(rel.clone());
+                        }
+                        out.push(Change::new(rel, ChangeKind::Created, kind));
+                    }
+                    Some(base) if base.kind != kind => out.push(type_change(rel, kind)),
+                    Some(base) => match kind {
+                        // Copied up only because something below changed.
+                        EntryKind::Dir => stack.push(rel),
+                        EntryKind::File => {
+                            if self.content_changed(&rel, base, &meta)? {
+                                out.push(Change::new(rel, ChangeKind::Modified, kind));
+                            }
+                        }
+                        EntryKind::Symlink => {
+                            if fs::read_link(&path).ok() != base.link {
+                                out.push(Change::new(rel, ChangeKind::Modified, kind));
+                            }
+                        }
+                    },
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Baseline entries strictly below `rel` (BTreeMap order keeps them contiguous).
+    fn descendants<'a>(&'a self, rel: &'a Path) -> impl Iterator<Item = (&'a PathBuf, &'a Entry)> {
+        self.baseline
+            .range(rel.to_path_buf()..)
+            .skip_while(move |(k, _)| k.as_path() == rel)
+            .take_while(move |(k, _)| k.starts_with(rel))
+    }
+
+    /// Does the staged file differ from the real one (mode or content)?
+    fn content_changed(
         &self,
         rel: &Path,
         base: &Entry,
         meta: &fs::Metadata,
     ) -> Result<bool, WorkspaceError> {
-        let now = Stamp::of(meta);
-        if now == base.staged {
-            return Ok(false);
-        }
-        if now.mode != base.real.mode {
+        if mode_of(meta) != base.real.mode {
             return Ok(true);
         }
-        let staged = self.staging.join(rel);
+        let staged = self.staged_path(rel);
         let real = self.project.join(rel);
         same_content(&staged, &real)
             .map(|same| !same)
@@ -573,7 +796,7 @@ impl Workspace {
             })
         });
 
-        let backups = self.root.join("backup");
+        let backups = self.root.join(INTERNAL_DIR).join("backup");
         let mut journal = Vec::new();
         for c in plan {
             if let Err(e) = self.apply_one(c, &backups, &mut journal) {
@@ -632,7 +855,7 @@ impl Workspace {
 
     fn apply_one(&self, c: &Change, backups: &Path, journal: &mut Vec<Undo>) -> io::Result<()> {
         let real = self.project.join(&c.rel);
-        let staged = self.staging.join(&c.rel);
+        let staged = self.staged_path(&c.rel);
         match (c.kind, c.entry) {
             (ChangeKind::Created, EntryKind::Dir) if c.bulk => {
                 copy_tree(&staged, &real)?;
@@ -682,7 +905,7 @@ impl Workspace {
     pub fn diff(&self, c: &Change) -> String {
         let rel = c.rel.display();
         let real = self.project.join(&c.rel);
-        let staged = self.staging.join(&c.rel);
+        let staged = self.staged_path(&c.rel);
         let verb = match c.kind {
             ChangeKind::Created => "new",
             ChangeKind::Modified => "modified",
@@ -744,7 +967,7 @@ impl Workspace {
             return None;
         }
         let old = (c.kind != ChangeKind::Created).then(|| self.project.join(&c.rel));
-        let new = (c.kind != ChangeKind::Deleted).then(|| self.staging.join(&c.rel));
+        let new = (c.kind != ChangeKind::Deleted).then(|| self.staged_path(&c.rel));
         let old_text = read_text(old.as_deref()).ok()?;
         let new_text = read_text(new.as_deref()).ok()?;
         let diff = TextDiff::from_lines(&old_text, &new_text);
@@ -758,10 +981,215 @@ impl Workspace {
         )
     }
 
-    /// Delete the workspace (staging copy and backups).
+    /// Delete the workspace (staging view, layers, state and backups).
     pub fn remove(self) -> Result<(), WorkspaceError> {
         remove_tree(&self.root)
     }
+
+    // -----------------------------------------------------------------------------------------
+    // Persistence (for --review)
+    // -----------------------------------------------------------------------------------------
+
+    fn save(&self) -> Result<(), WorkspaceError> {
+        let internal = self.root.join(INTERNAL_DIR);
+        let state = StateFile {
+            version: STATE_VERSION,
+            project: self.project.clone(),
+            staging: self.staging.clone(),
+            entries: self.entries,
+            bytes_copied: self.bytes_copied,
+            excluded: self.excluded.clone(),
+            passthrough: self.passthrough.clone(),
+            skipped: self.skipped.clone(),
+            rules: self.rules.clone(),
+            layout: self.layout.clone(),
+        };
+        let text = toml::to_string(&state)
+            .map_err(|e| WorkspaceError::State(format!("cannot encode state: {e}")))?;
+        write_atomic(&internal.join(STATE_FILE), text.as_bytes())?;
+
+        let mut lines = String::new();
+        for (rel, e) in &self.baseline {
+            let _ = writeln!(
+                lines,
+                "{}\t{}\t{}\t{}",
+                match e.kind {
+                    EntryKind::File => 'F',
+                    EntryKind::Dir => 'D',
+                    EntryKind::Symlink => 'L',
+                },
+                encode_stamp(&e.real),
+                encode_stamp(&e.staged),
+                hex_path(rel),
+            );
+            if let Some(link) = &e.link {
+                let _ = writeln!(lines, ">\t{}", hex_path(link));
+            }
+        }
+        write_atomic(&internal.join(BASELINE_FILE), lines.as_bytes())
+    }
+
+    /// Re-open the workspace a previous session left for review.
+    pub fn open(project: &Path, cache_dir: &Path) -> Result<Workspace, WorkspaceError> {
+        let root = root_for(cache_dir, project);
+        if fs::symlink_metadata(&root).is_err() {
+            return Err(WorkspaceError::NoPending(root));
+        }
+        let root = fs::canonicalize(&root)
+            .map_err(io_err(format!("cannot resolve {}", root.display())))?;
+        let internal = root.join(INTERNAL_DIR);
+        let bad = |what: &str| WorkspaceError::State(format!("{what} in {}", internal.display()));
+        let text = fs::read_to_string(internal.join(STATE_FILE))
+            .map_err(|_| bad("missing state file (interrupted before setup finished?)"))?;
+        let state: StateFile =
+            toml::from_str(&text).map_err(|e| bad(&format!("invalid state file ({e})")))?;
+        if state.version != STATE_VERSION {
+            return Err(bad("unsupported state version"));
+        }
+        if state.project != project {
+            return Err(bad("state for a different project"));
+        }
+        let lines = fs::read_to_string(internal.join(BASELINE_FILE))
+            .map_err(|_| bad("missing baseline"))?;
+        let mut baseline: BTreeMap<PathBuf, Entry> = BTreeMap::new();
+        let mut last: Option<PathBuf> = None;
+        for line in lines.lines() {
+            let fields: Vec<&str> = line.split('\t').collect();
+            match fields.as_slice() {
+                [">", link] => {
+                    let link = unhex_path(link).ok_or_else(|| bad("invalid link"))?;
+                    let entry = last
+                        .as_ref()
+                        .and_then(|k| baseline.get_mut(k))
+                        .ok_or_else(|| bad("orphan link record"))?;
+                    entry.link = Some(link);
+                }
+                [kind, real, staged, path] => {
+                    let kind = match *kind {
+                        "F" => EntryKind::File,
+                        "D" => EntryKind::Dir,
+                        "L" => EntryKind::Symlink,
+                        _ => return Err(bad("invalid entry kind")),
+                    };
+                    let rel = unhex_path(path).ok_or_else(|| bad("invalid path"))?;
+                    let entry = Entry {
+                        kind,
+                        real: decode_stamp(real).ok_or_else(|| bad("invalid stamp"))?,
+                        staged: decode_stamp(staged).ok_or_else(|| bad("invalid stamp"))?,
+                        link: None,
+                    };
+                    baseline.insert(rel.clone(), entry);
+                    last = Some(rel);
+                }
+                _ => return Err(bad("malformed baseline line")),
+            }
+        }
+        Ok(Workspace {
+            root,
+            staging: state.staging,
+            project: state.project,
+            layout: state.layout,
+            rules: state.rules,
+            baseline,
+            excluded: state.excluded,
+            passthrough: state.passthrough,
+            skipped: state.skipped,
+            entries: state.entries,
+            bytes_copied: state.bytes_copied,
+        })
+    }
+}
+
+/// Persisted workspace metadata. Plain values first, tables last (TOML ordering).
+#[derive(Debug, Serialize, Deserialize)]
+struct StateFile {
+    version: u32,
+    project: PathBuf,
+    staging: PathBuf,
+    entries: u64,
+    bytes_copied: u64,
+    excluded: Vec<PathBuf>,
+    passthrough: Vec<PathBuf>,
+    skipped: Vec<PathBuf>,
+    rules: Rules,
+    layout: Layout,
+}
+
+fn staging_name(project: &Path) -> PathBuf {
+    match project.file_name() {
+        Some(name) if name != INTERNAL_DIR => PathBuf::from(name),
+        _ => PathBuf::from("project"),
+    }
+}
+
+fn bulk_dir(rel: PathBuf) -> Change {
+    let mut c = Change::new(rel, ChangeKind::Created, EntryKind::Dir);
+    c.bulk = true;
+    c
+}
+
+fn type_change(rel: PathBuf, kind: EntryKind) -> Change {
+    let mut c = Change::new(rel, ChangeKind::Modified, kind);
+    c.blocked = Some(Blocked::TypeChange);
+    c
+}
+
+fn encode_stamp(s: &Stamp) -> String {
+    let mtime = s.mtime.map_or_else(|| "-".to_string(), |m| m.to_string());
+    format!("{},{mtime},{}", s.len, s.mode)
+}
+
+fn decode_stamp(text: &str) -> Option<Stamp> {
+    let mut parts = text.split(',');
+    let len = parts.next()?.parse().ok()?;
+    let mtime = match parts.next()? {
+        "-" => None,
+        m => Some(m.parse().ok()?),
+    };
+    let mode = parts.next()?.parse().ok()?;
+    parts.next().is_none().then_some(Stamp { len, mtime, mode })
+}
+
+/// Hex-encode a path's raw bytes (file names need not be UTF-8).
+fn hex_path(path: &Path) -> String {
+    path.as_os_str()
+        .as_encoded_bytes()
+        .iter()
+        .fold(String::new(), |mut s, b| {
+            let _ = write!(s, "{b:02x}");
+            s
+        })
+}
+
+fn unhex_path(hex: &str) -> Option<PathBuf> {
+    if hex.len() % 2 != 0 {
+        return None;
+    }
+    let bytes = (0..hex.len())
+        .step_by(2)
+        .map(|i| {
+            hex.get(i..i + 2)
+                .and_then(|b| u8::from_str_radix(b, 16).ok())
+        })
+        .collect::<Option<Vec<u8>>>()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        Some(PathBuf::from(OsString::from_vec(bytes)))
+    }
+    #[cfg(not(unix))]
+    {
+        String::from_utf8(bytes)
+            .ok()
+            .map(|s| PathBuf::from(OsString::from(s)))
+    }
+}
+
+fn write_atomic(path: &Path, data: &[u8]) -> Result<(), WorkspaceError> {
+    let tmp = path.with_extension("tmp");
+    fs::write(&tmp, data)
+        .and_then(|()| fs::rename(&tmp, path))
+        .map_err(io_err(format!("cannot write {}", path.display())))
 }
 
 /// Text of a file for diffing; `None` means "absent" (empty).
@@ -891,7 +1319,8 @@ fn copy_tree(src: &Path, dst: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// `remove_dir_all` that also copes with read-only directories (e.g. the Go module cache).
+/// `remove_dir_all` that also copes with read-only directories (the Go module cache, overlay's
+/// mode-000 `work/work`).
 fn remove_tree(path: &Path) -> Result<(), WorkspaceError> {
     match fs::remove_dir_all(path) {
         Ok(()) => return Ok(()),
@@ -981,11 +1410,55 @@ mod tests {
     }
 
     fn create(fx: &Fx) -> Workspace {
-        Workspace::create(&fx.project, &fx.cache, rules(fx), false).unwrap()
+        Workspace::create(&fx.project, &fx.cache, rules(fx), false, LayoutKind::Copy).unwrap()
     }
 
     fn find<'a>(changes: &'a [Change], rel: &str) -> Option<&'a Change> {
         changes.iter().find(|c| c.rel == Path::new(rel))
+    }
+
+    /// Simulate the agent's work on the copy layout.
+    fn edit_copy(ws: &Workspace) {
+        fs::write(ws.staging.join("NEW.md"), "hello\n").unwrap();
+        fs::write(ws.staging.join("README.md"), "line 1\nline two\n").unwrap();
+        fs::remove_file(ws.staging.join("src/lib.rs")).unwrap();
+        fs::remove_file(ws.staging.join("old/gone.txt")).unwrap();
+        fs::remove_dir(ws.staging.join("old")).unwrap();
+        fs::create_dir_all(ws.staging.join("d/e")).unwrap();
+        fs::write(ws.staging.join("d/e/f.txt"), "f\n").unwrap();
+    }
+
+    fn assert_standard_changes(ch: &[Change]) {
+        let kind = |rel| find(ch, rel).map(|c| c.kind);
+        assert_eq!(kind("NEW.md"), Some(ChangeKind::Created));
+        assert_eq!(kind("README.md"), Some(ChangeKind::Modified));
+        assert_eq!(kind("src/lib.rs"), Some(ChangeKind::Deleted));
+        assert_eq!(kind("old"), Some(ChangeKind::Deleted));
+        assert_eq!(kind("old/gone.txt"), Some(ChangeKind::Deleted));
+        assert_eq!(kind("d/e/f.txt"), Some(ChangeKind::Created));
+        assert_eq!(kind("src/keep.rs"), None);
+        assert!(ch.iter().all(|c| c.blocked.is_none()), "{ch:?}");
+    }
+
+    fn assert_standard_applied(fx: &Fx) {
+        assert_eq!(
+            fs::read_to_string(fx.project.join("NEW.md")).unwrap(),
+            "hello\n"
+        );
+        assert_eq!(
+            fs::read_to_string(fx.project.join("README.md")).unwrap(),
+            "line 1\nline two\n"
+        );
+        assert!(!fx.project.join("src/lib.rs").exists());
+        assert!(!fx.project.join("old").exists());
+        assert_eq!(
+            fs::read_to_string(fx.project.join("d/e/f.txt")).unwrap(),
+            "f\n"
+        );
+        assert_eq!(
+            fs::read_to_string(fx.project.join(".env")).unwrap(),
+            "SECRET"
+        );
     }
 
     #[test]
@@ -999,6 +1472,8 @@ mod tests {
         assert!(ws.excluded.contains(&PathBuf::from(".env")));
         assert!(ws.excluded.contains(&PathBuf::from("sub/.env.local")));
         assert!(!ws.staging.starts_with(&fx.project));
+        // Bookkeeping lives outside the staging view.
+        assert!(!ws.root.join(INTERNAL_DIR).starts_with(&ws.staging));
     }
 
     #[test]
@@ -1012,23 +1487,9 @@ mod tests {
     fn detects_created_modified_deleted() {
         let fx = fixture();
         let ws = create(&fx);
-        fs::write(ws.staging.join("NEW.md"), "hello\n").unwrap();
-        fs::write(ws.staging.join("README.md"), "line 1\nline two\n").unwrap();
-        fs::remove_file(ws.staging.join("src/lib.rs")).unwrap();
-        fs::remove_file(ws.staging.join("old/gone.txt")).unwrap();
-        fs::remove_dir(ws.staging.join("old")).unwrap();
-        fs::create_dir_all(ws.staging.join("d/e")).unwrap();
-        fs::write(ws.staging.join("d/e/f.txt"), "f\n").unwrap();
-
+        edit_copy(&ws);
         let ch = ws.changes().unwrap();
-        let kind = |rel| find(&ch, rel).map(|c| c.kind);
-        assert_eq!(kind("NEW.md"), Some(ChangeKind::Created));
-        assert_eq!(kind("README.md"), Some(ChangeKind::Modified));
-        assert_eq!(kind("src/lib.rs"), Some(ChangeKind::Deleted));
-        assert_eq!(kind("old"), Some(ChangeKind::Deleted));
-        assert_eq!(kind("d/e/f.txt"), Some(ChangeKind::Created));
-        assert_eq!(kind("src/keep.rs"), None);
-        assert!(ch.iter().all(|c| c.blocked.is_none()));
+        assert_standard_changes(&ch);
         assert_eq!(ws.line_stats(find(&ch, "README.md").unwrap()), Some((1, 1)));
         assert!(ws
             .diff(find(&ch, "README.md").unwrap())
@@ -1080,35 +1541,10 @@ mod tests {
     fn apply_brings_changes_back() {
         let fx = fixture();
         let ws = create(&fx);
-        fs::write(ws.staging.join("NEW.md"), "hello\n").unwrap();
-        fs::write(ws.staging.join("README.md"), "rewritten\n").unwrap();
-        fs::remove_file(ws.staging.join("src/lib.rs")).unwrap();
-        fs::remove_file(ws.staging.join("old/gone.txt")).unwrap();
-        fs::remove_dir(ws.staging.join("old")).unwrap();
-        fs::create_dir_all(ws.staging.join("d/e")).unwrap();
-        fs::write(ws.staging.join("d/e/f.txt"), "f\n").unwrap();
-
+        edit_copy(&ws);
         let report = ws.apply(&ws.changes().unwrap()).unwrap();
         assert_eq!(report.conflicts, 0);
-        assert_eq!(
-            fs::read_to_string(fx.project.join("NEW.md")).unwrap(),
-            "hello\n"
-        );
-        assert_eq!(
-            fs::read_to_string(fx.project.join("README.md")).unwrap(),
-            "rewritten\n"
-        );
-        assert!(!fx.project.join("src/lib.rs").exists());
-        assert!(!fx.project.join("old").exists());
-        assert_eq!(
-            fs::read_to_string(fx.project.join("d/e/f.txt")).unwrap(),
-            "f\n"
-        );
-        assert_eq!(
-            fs::read_to_string(fx.project.join(".env")).unwrap(),
-            "SECRET"
-        );
-
+        assert_standard_applied(&fx);
         let root = ws.root.clone();
         ws.remove().unwrap();
         assert!(!root.exists());
@@ -1147,10 +1583,96 @@ mod tests {
         let fx = fixture();
         let ws = create(&fx);
         fs::write(ws.staging.join("work.txt"), "unsaved").unwrap();
-        let err = Workspace::create(&fx.project, &fx.cache, rules(&fx), false).unwrap_err();
+        let err = Workspace::create(&fx.project, &fx.cache, rules(&fx), false, LayoutKind::Copy)
+            .unwrap_err();
         assert!(matches!(err, WorkspaceError::Pending(_)));
-        let fresh = Workspace::create(&fx.project, &fx.cache, rules(&fx), true).unwrap();
+        let fresh =
+            Workspace::create(&fx.project, &fx.cache, rules(&fx), true, LayoutKind::Copy).unwrap();
         assert!(!fresh.staging.join("work.txt").exists());
+    }
+
+    #[test]
+    fn reopened_workspace_sees_the_same_changes() {
+        let fx = fixture();
+        let ws = create(&fx);
+        edit_copy(&ws);
+        let before = ws.changes().unwrap();
+        drop(ws); // the session ends without a decision
+
+        let reopened = Workspace::open(&fx.project, &fx.cache).unwrap();
+        assert_eq!(reopened.changes().unwrap(), before);
+        reopened.apply(&before).unwrap();
+        assert_standard_applied(&fx);
+    }
+
+    #[test]
+    fn open_without_pending_workspace_fails() {
+        let fx = fixture();
+        assert!(matches!(
+            Workspace::open(&fx.project, &fx.cache),
+            Err(WorkspaceError::NoPending(_))
+        ));
+    }
+
+    #[test]
+    fn stamps_and_paths_roundtrip() {
+        for s in [
+            Stamp {
+                len: 0,
+                mtime: None,
+                mode: 0,
+            },
+            Stamp {
+                len: u64::MAX,
+                mtime: Some(-5),
+                mode: 0o755,
+            },
+            Stamp {
+                len: 7,
+                mtime: Some(1_700_000_000_123_456_789),
+                mode: 0o644,
+            },
+        ] {
+            assert_eq!(decode_stamp(&encode_stamp(&s)), Some(s));
+        }
+        for p in ["a/b c/ünï.txt", ".env", "x\ty"] {
+            assert_eq!(unhex_path(&hex_path(Path::new(p))), Some(PathBuf::from(p)));
+        }
+        assert_eq!(unhex_path("zz"), None);
+        assert_eq!(decode_stamp("1,2"), None);
+    }
+
+    #[test]
+    fn state_file_roundtrips_for_both_layouts() {
+        for layout in [
+            Layout::Copy,
+            Layout::Overlay {
+                upper: "/r/.airlock/upper".into(),
+                work: "/r/.airlock/work".into(),
+            },
+        ] {
+            let state = StateFile {
+                version: STATE_VERSION,
+                project: "/p".into(),
+                staging: "/r/p".into(),
+                entries: 3,
+                bytes_copied: 10,
+                excluded: vec![".env".into()],
+                passthrough: vec!["/p/node_modules".into()],
+                skipped: vec![],
+                rules: Rules {
+                    deny: vec!["/h/.ssh".into()],
+                    deny_patterns: vec![".env".into()],
+                    protect: vec!["/p/.git/hooks".into()],
+                    passthrough: vec!["node_modules".into()],
+                },
+                layout: layout.clone(),
+            };
+            let text = toml::to_string(&state).unwrap();
+            let back: StateFile = toml::from_str(&text).unwrap();
+            assert_eq!(back.layout, layout, "{text}");
+            assert_eq!(back.rules, state.rules);
+        }
     }
 
     #[test]
@@ -1221,5 +1743,119 @@ mod tests {
             "line 1\nline 2\n"
         );
         assert!(!src.join("new.rs").exists());
+    }
+
+    /// The overlay layout is exercised without mounting anything: the test writes the upper
+    /// layer exactly as overlayfs would (copy-ups, whiteouts, opaque directories).
+    #[cfg(target_os = "linux")]
+    mod overlay {
+        use super::*;
+        use crate::sandbox::linux::{make_whiteout, mark_opaque};
+
+        fn create_overlay(fx: &Fx) -> Option<(Workspace, PathBuf)> {
+            match Workspace::create(
+                &fx.project,
+                &fx.cache,
+                rules(fx),
+                false,
+                LayoutKind::Overlay,
+            ) {
+                Ok(ws) => {
+                    let Layout::Overlay { upper, .. } = &ws.layout else {
+                        panic!("not an overlay layout")
+                    };
+                    let upper = upper.clone();
+                    Some((ws, upper))
+                }
+                // Kernels before 5.8 cannot create whiteouts unprivileged.
+                Err(e) => {
+                    eprintln!("skipping overlay test: {e}");
+                    None
+                }
+            }
+        }
+
+        #[test]
+        fn denied_files_are_hidden_by_whiteouts_and_nothing_is_copied() {
+            let fx = fixture();
+            let Some((ws, upper)) = create_overlay(&fx) else {
+                return;
+            };
+            assert_eq!(ws.bytes_copied, 0);
+            assert!(fs::read_dir(&ws.staging).unwrap().next().is_none());
+            for rel in [".env", "sub/.env.local"] {
+                assert!(is_whiteout(&fs::symlink_metadata(upper.join(rel)).unwrap()));
+            }
+            assert_eq!(ws.changes().unwrap(), vec![]);
+        }
+
+        #[test]
+        fn upper_layer_changes_are_detected_and_applied() {
+            let fx = fixture();
+            let Some((ws, upper)) = create_overlay(&fx) else {
+                return;
+            };
+            fs::write(upper.join("NEW.md"), "hello\n").unwrap();
+            fs::write(upper.join("README.md"), "line 1\nline two\n").unwrap();
+            fs::create_dir(upper.join("src")).unwrap();
+            make_whiteout(&upper.join("src/lib.rs")).unwrap();
+            fs::write(upper.join("src/keep.rs"), "unchanged\n").unwrap(); // copy-up, same content
+            make_whiteout(&upper.join("old")).unwrap();
+            fs::create_dir_all(upper.join("d/e")).unwrap();
+            fs::write(upper.join("d/e/f.txt"), "f\n").unwrap();
+            // The command creates its own .env, replacing our whiteout.
+            fs::remove_file(upper.join(".env")).unwrap();
+            fs::write(upper.join(".env"), "AGENT").unwrap();
+
+            let ch = ws.changes().unwrap();
+            assert_eq!(
+                find(&ch, ".env").and_then(|c| c.blocked),
+                Some(Blocked::Denied)
+            );
+            let allowed: Vec<Change> = ch.iter().filter(|c| c.blocked.is_none()).cloned().collect();
+            assert_standard_changes(&allowed);
+            ws.apply(&ch).unwrap();
+            assert_standard_applied(&fx);
+        }
+
+        #[test]
+        fn opaque_directory_deletes_lower_contents() {
+            let fx = fixture();
+            let Some((ws, upper)) = create_overlay(&fx) else {
+                return;
+            };
+            // `rm -rf old && mkdir old && echo n > old/new.txt` inside the overlay.
+            fs::create_dir(upper.join("old")).unwrap();
+            if mark_opaque(&upper.join("old")).is_err() {
+                eprintln!("skipping: filesystem without user xattrs");
+                return;
+            }
+            fs::write(upper.join("old/new.txt"), "n").unwrap();
+            let ch = ws.changes().unwrap();
+            assert_eq!(
+                find(&ch, "old/gone.txt").map(|c| c.kind),
+                Some(ChangeKind::Deleted)
+            );
+            assert_eq!(
+                find(&ch, "old/new.txt").map(|c| c.kind),
+                Some(ChangeKind::Created)
+            );
+            assert_eq!(find(&ch, "old").map(|c| c.kind), None);
+        }
+
+        #[test]
+        fn overlay_workspace_can_be_reopened() {
+            let fx = fixture();
+            let Some((ws, upper)) = create_overlay(&fx) else {
+                return;
+            };
+            fs::write(upper.join("NEW.md"), "hello\n").unwrap();
+            drop(ws);
+            let reopened = Workspace::open(&fx.project, &fx.cache).unwrap();
+            assert!(matches!(reopened.layout, Layout::Overlay { .. }));
+            let ch = reopened.changes().unwrap();
+            assert_eq!(ch.len(), 1);
+            assert_eq!(ch[0].rel, Path::new("NEW.md"));
+        }
     }
 }

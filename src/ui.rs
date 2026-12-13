@@ -332,10 +332,20 @@ pub fn confirm_trust(path: &Path, content: &str) -> io::Result<bool> {
 }
 
 /// Post-run summary of the staging workspace (stderr).
-pub fn workspace_summary(ws: &Workspace, changes: &[Change], exit_code: i32) -> String {
+pub fn workspace_summary(ws: &Workspace, changes: &[Change], exit_code: Option<i32>) -> String {
     const MAX_LISTED: usize = 100;
     let mut out = String::new();
-    let _ = writeln!(out, "\nairlock: command exited with code {exit_code}");
+    match exit_code {
+        Some(code) => {
+            let _ = writeln!(out, "\nairlock: command exited with code {code}");
+        }
+        None => {
+            let _ = writeln!(
+                out,
+                "airlock: reviewing the workspace kept from a previous session"
+            );
+        }
+    }
     if changes.is_empty() {
         let _ = writeln!(out, "airlock: no changes to the project");
         return out;

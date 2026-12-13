@@ -367,8 +367,114 @@ pub fn render_plan(plan: &RulePlan) -> String {
     out
 }
 
+// ---------------------------------------------------------------------------------------------
+// Overlay workspace primitives
+// ---------------------------------------------------------------------------------------------
+
+/// Hidden first argument that turns `airlock` into the overlay capability probe.
+pub const OVERLAY_PROBE_ARG: &str = "__airlock-overlay-probe";
+
+/// Mount options for an unprivileged overlay. Paths containing the option separators cannot be
+/// expressed safely, so they are rejected rather than escaped.
+pub fn overlay_options(lower: &Path, upper: &Path, work: &Path) -> Result<String, String> {
+    let mut parts = Vec::new();
+    for (key, path) in [("lowerdir", lower), ("upperdir", upper), ("workdir", work)] {
+        let s = path
+            .to_str()
+            .ok_or_else(|| format!("{} is not valid UTF-8", path.display()))?;
+        if s.contains([',', ':', '\\']) || s.chars().any(char::is_control) {
+            return Err(format!(
+                "{s} contains a character overlayfs options cannot express (',' ':' '\\')"
+            ));
+        }
+        parts.push(format!("{key}={s}"));
+    }
+    // userxattr: unprivileged mounts keep overlay metadata in user.overlay.* xattrs.
+    parts.push("userxattr".into());
+    Ok(parts.join(","))
+}
+
+/// Is `path` an overlay whiteout (a 0:0 character device)?
+pub fn is_whiteout(meta: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+        meta.file_type().is_char_device() && meta.rdev() == 0
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        false
+    }
+}
+
 #[cfg(target_os = "linux")]
-pub use enforce::{trampoline_main, InteractiveSignalGuard, LandlockBackend};
+fn c_path(path: &Path) -> io::Result<std::ffi::CString> {
+    use std::os::unix::ffi::OsStrExt;
+    std::ffi::CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains a NUL byte"))
+}
+
+const OPAQUE_XATTR: &std::ffi::CStr = c"user.overlay.opaque";
+
+/// Create an overlay whiteout at `path`, hiding the lower-layer entry of the same name.
+/// Unprivileged since Linux 5.8 (0:0 character devices are exempt from CAP_MKNOD).
+#[cfg(target_os = "linux")]
+pub fn make_whiteout(path: &Path) -> io::Result<()> {
+    let c = c_path(path)?;
+    // SAFETY: `c` is a valid NUL-terminated path for the duration of the call.
+    let rc = unsafe { libc::mknod(c.as_ptr(), libc::S_IFCHR | 0o600, 0) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// Did the overlay mark this upper-layer directory opaque (lower contents replaced)?
+#[cfg(target_os = "linux")]
+pub fn is_opaque_dir(path: &Path) -> bool {
+    let Ok(c) = c_path(path) else {
+        return false;
+    };
+    let mut buf = [0u8; 4];
+    // SAFETY: both strings are NUL-terminated and `buf` is writable for `buf.len()` bytes.
+    let n = unsafe {
+        libc::lgetxattr(
+            c.as_ptr(),
+            OPAQUE_XATTR.as_ptr(),
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+        )
+    };
+    n == 1 && buf.first() == Some(&b'y')
+}
+
+/// Test helper: mark a directory opaque the way overlayfs does.
+#[cfg(all(test, target_os = "linux"))]
+pub fn mark_opaque(path: &Path) -> io::Result<()> {
+    let c = c_path(path)?;
+    // SAFETY: valid NUL-terminated strings and a 1-byte value buffer.
+    let rc = unsafe {
+        libc::lsetxattr(
+            c.as_ptr(),
+            OPAQUE_XATTR.as_ptr(),
+            b"y".as_ptr().cast(),
+            1,
+            0,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub use enforce::{
+    overlay_available, overlay_probe_main, trampoline_main, InteractiveSignalGuard, LandlockBackend,
+};
 
 #[cfg(target_os = "linux")]
 mod enforce {
@@ -490,6 +596,141 @@ mod enforce {
         }
     }
 
+    /// Enter a private user + mount namespace and mount the overlay workspace. The namespace
+    /// maps our uid/gid to themselves (the command never becomes root); the capabilities it
+    /// grants are dropped at `execve` and further mounts are blocked by Landlock and seccomp.
+    fn enter_namespace() -> Result<(), String> {
+        use nix::mount::{mount, MsFlags};
+        use nix::sched::{unshare, CloneFlags};
+        use nix::unistd::{getgid, getuid};
+
+        let (uid, gid) = (getuid(), getgid());
+        unshare(CloneFlags::CLONE_NEWUSER | CloneFlags::CLONE_NEWNS)
+            .map_err(|e| format!("cannot create a user namespace: {e}"))?;
+        let write = |file: &str, data: String| {
+            std::fs::write(file, data).map_err(|e| format!("cannot write {file}: {e}"))
+        };
+        write("/proc/self/setgroups", "deny".into())?;
+        write("/proc/self/uid_map", format!("{uid} {uid} 1"))?;
+        write("/proc/self/gid_map", format!("{gid} {gid} 1"))?;
+        mount(
+            None::<&str>,
+            "/",
+            None::<&str>,
+            MsFlags::MS_REC | MsFlags::MS_PRIVATE,
+            None::<&str>,
+        )
+        .map_err(|e| format!("cannot make mounts private: {e}"))
+    }
+
+    fn mount_overlay(spec: &crate::sandbox::OverlaySpec) -> Result<(), SandboxError> {
+        use nix::mount::{mount, MsFlags};
+
+        let fail = |msg: String| SandboxError::Unsupported(format!("overlay workspace: {msg}"));
+        let options = overlay_options(&spec.lower, &spec.upper, &spec.work).map_err(fail)?;
+        enter_namespace().map_err(fail)?;
+        mount(
+            Some("overlay"),
+            &spec.merged,
+            Some("overlay"),
+            MsFlags::empty(),
+            Some(options.as_str()),
+        )
+        .map_err(|e| fail(format!("cannot mount overlay: {e}")))?;
+        for real in &spec.binds {
+            let Some(name) = real.file_name() else {
+                continue;
+            };
+            let target = spec.merged.join(name);
+            if target.is_dir() {
+                mount(
+                    Some(real),
+                    &target,
+                    None::<&str>,
+                    MsFlags::MS_BIND | MsFlags::MS_REC,
+                    None::<&str>,
+                )
+                .map_err(|e| fail(format!("cannot bind {}: {e}", real.display())))?;
+            }
+        }
+        // The inherited cwd points below the (now hidden) empty mount point.
+        std::env::set_current_dir(&spec.cwd)
+            .or_else(|_| std::env::set_current_dir(&spec.merged))
+            .map_err(|e| fail(format!("cannot enter {}: {e}", spec.merged.display())))
+    }
+
+    /// Entry point for `airlock __airlock-overlay-probe <dir>`: try a throwaway overlay mount.
+    pub fn overlay_probe_main(args: &[OsString]) -> u8 {
+        use nix::mount::{mount, MsFlags};
+        let Some(dir) = args.first().map(std::path::PathBuf::from) else {
+            return 2;
+        };
+        let result = (|| -> Result<(), String> {
+            let [lower, upper, work, merged] =
+                ["lower", "upper", "work", "merged"].map(|d| dir.join(d));
+            for d in [&lower, &upper, &work, &merged] {
+                std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
+            }
+            std::fs::write(lower.join("probe"), "x").map_err(|e| e.to_string())?;
+            make_whiteout(&upper.join("hidden")).map_err(|e| format!("whiteout: {e}"))?;
+            let options = overlay_options(&lower, &upper, &work)?;
+            enter_namespace()?;
+            mount(
+                Some("overlay"),
+                &merged,
+                Some("overlay"),
+                MsFlags::empty(),
+                Some(options.as_str()),
+            )
+            .map_err(|e| format!("cannot mount overlay: {e}"))?;
+            if merged.join("probe").is_file() {
+                Ok(())
+            } else {
+                Err("overlay mounted but the lower layer is not visible".into())
+            }
+        })();
+        match result {
+            Ok(()) => 0,
+            Err(e) => {
+                eprintln!("{e}");
+                1
+            }
+        }
+    }
+
+    /// Can this host mount an unprivileged overlay under `parent`? Runs the probe in a child
+    /// process (namespaces cannot be left once entered). `Err` carries the reason.
+    pub fn overlay_available(parent: &Path) -> Result<(), String> {
+        let dir = parent.join(format!(".overlay-probe-{}", std::process::id()));
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let output = Command::new(exe)
+            .arg(OVERLAY_PROBE_ARG)
+            .arg(&dir)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .map_err(|e| e.to_string());
+        // overlayfs leaves work/work with mode 000; make it removable first.
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(
+                dir.join("work/work"),
+                std::fs::Permissions::from_mode(0o700),
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        let output = output?;
+        if output.status.success() {
+            Ok(())
+        } else {
+            let reason = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            Err(if reason.is_empty() {
+                "the overlay probe failed".into()
+            } else {
+                reason
+            })
+        }
+    }
+
     fn trampoline(args: &[OsString]) -> Result<Infallible, TrampolineError> {
         let [program, argv0, rest @ ..] = args else {
             return Err(SandboxError::Setup("malformed trampoline invocation".into()).into());
@@ -499,6 +740,10 @@ mod enforce {
         let policy: SandboxPolicy = toml::from_str(&encoded)
             .map_err(|e| SandboxError::Setup(format!("cannot decode policy: {e}")))?;
 
+        // The overlay must exist before planning: Landlock rules attach to its inodes.
+        if let Some(overlay) = &policy.overlay {
+            mount_overlay(overlay)?;
+        }
         let plan = plan(&policy)?;
         apply_rlimits(&policy.limits)?;
         let abi = apply_landlock(&policy, &plan)?;

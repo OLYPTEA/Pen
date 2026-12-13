@@ -34,12 +34,12 @@ use anyhow::{bail, Context as _};
 use clap::Parser as _;
 
 use crate::cli::{Cli, OnExit};
-use crate::config::{ConfigFile, TrustStore, GLOBAL_CONFIG_FILE, LOCAL_CONFIG_FILE};
+use crate::config::{ConfigFile, TrustStore, WorkspaceMode, GLOBAL_CONFIG_FILE, LOCAL_CONFIG_FILE};
 use crate::policy::PolicyInput;
 use crate::proxy::{Proxy, ProxyConfig};
 use crate::sandbox::{LaunchSpec, NetworkMode, EXIT_AIRLOCK_ERROR};
 use crate::ui::Review;
-use crate::workspace::Workspace;
+use crate::workspace::{LayoutKind, Workspace};
 
 fn main() -> ExitCode {
     let args: Vec<OsString> = std::env::args_os().collect();
@@ -48,6 +48,15 @@ fn main() -> ExitCode {
         .is_some_and(|a| a == sandbox::linux::TRAMPOLINE_ARG)
     {
         return ExitCode::from(trampoline(args.get(2..).unwrap_or_default()));
+    }
+    #[cfg(target_os = "linux")]
+    if args
+        .get(1)
+        .is_some_and(|a| a == sandbox::linux::OVERLAY_PROBE_ARG)
+    {
+        return ExitCode::from(sandbox::linux::overlay_probe_main(
+            args.get(2..).unwrap_or_default(),
+        ));
     }
 
     let cli = Cli::parse();
@@ -97,6 +106,13 @@ fn run(cli: Cli) -> anyhow::Result<i32> {
     if cli.init {
         return init(&project_dir, &trust);
     }
+    let xdg_cache = std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from);
+    let cache_dir = config::cache_dir(&home, xdg_cache.as_deref());
+    if cli.review {
+        let ws = Workspace::open(&project_dir, &cache_dir)?;
+        finish_workspace(ws, cli.on_exit, None)?;
+        return Ok(0);
+    }
 
     let (cmd_name, cmd_args) = cli.command.split_first().context("no command given")?;
     let path_env = std::env::var_os("PATH");
@@ -140,19 +156,26 @@ fn run(cli: Cli) -> anyhow::Result<i32> {
         .map(|b| b.name())
         .unwrap_or("none (unsupported OS)");
 
-    let xdg_cache = std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from);
-    let cache_dir = config::cache_dir(&home, xdg_cache.as_deref());
     let passthrough: Vec<String> = config.workspace.passthrough.clone().unwrap_or_else(|| {
         workspace::DEFAULT_PASSTHROUGH
             .iter()
             .map(|s| s.to_string())
             .collect()
     });
+    let workspace_mode = cli
+        .workspace
+        .or(config.workspace.mode)
+        .unwrap_or(WorkspaceMode::Auto);
     let workspace_plan = if cli.direct {
         "DIRECT - the command modifies the project itself (--direct)".to_string()
     } else {
         format!(
-            "staged in {}, reviewed on exit (passthrough, not reviewed: {})",
+            "staged ({}) in {}, reviewed on exit (passthrough, not reviewed: {})",
+            match workspace_mode {
+                WorkspaceMode::Auto => "overlay if available, else copy",
+                WorkspaceMode::Copy => "copy",
+                WorkspaceMode::Overlay => "overlay",
+            },
             ui::tildify(&workspace::root_for(&cache_dir, &project_dir), &home),
             passthrough.join(", ")
         )
@@ -224,28 +247,71 @@ fn run(cli: Cli) -> anyhow::Result<i32> {
         NetworkMode::Blocked | NetworkMode::Unrestricted => None,
     };
 
-    // Transactional mode: the command works on a staging copy that never contains denied files.
+    // Transactional mode: the command works on a staging view that never contains denied files.
     let workspace = if cli.direct {
         None
     } else {
+        // The overlay is mounted by the sandbox trampoline, so it needs an active sandbox.
+        let layout = match workspace_mode {
+            WorkspaceMode::Copy => LayoutKind::Copy,
+            WorkspaceMode::Overlay => {
+                if capabilities.is_none() {
+                    bail!("--workspace overlay needs the sandbox; it cannot run unsandboxed");
+                }
+                overlay_supported(&cache_dir, &project_dir).map_err(|reason| {
+                    anyhow::anyhow!(
+                        "overlay workspaces are unavailable here: {reason}. Use --workspace copy \
+                         (on Ubuntu >= 23.10, unprivileged user namespaces may be restricted by \
+                         AppArmor: kernel.apparmor_restrict_unprivileged_userns)"
+                    )
+                })?;
+                LayoutKind::Overlay
+            }
+            WorkspaceMode::Auto => {
+                if capabilities.is_some() && overlay_supported(&cache_dir, &project_dir).is_ok() {
+                    LayoutKind::Overlay
+                } else {
+                    LayoutKind::Copy
+                }
+            }
+        };
         let rules = workspace::Rules {
             deny: policy.deny.clone(),
             deny_patterns: policy.deny_patterns.clone(),
             protect: policy.protect.clone(),
             passthrough,
         };
-        let ws = Workspace::create(&project_dir, &cache_dir, rules, cli.discard_pending)?;
+        let ws = Workspace::create(&project_dir, &cache_dir, rules, cli.discard_pending, layout)?;
         policy.project_dir = ws.staging.clone();
         policy.read_write.extend(ws.passthrough.iter().cloned());
+        if let workspace::Layout::Overlay { upper, work } = &ws.layout {
+            let rel = cwd.strip_prefix(&project_dir).unwrap_or(Path::new(""));
+            policy.overlay = Some(sandbox::OverlaySpec {
+                lower: project_dir.clone(),
+                upper: upper.clone(),
+                work: work.clone(),
+                merged: ws.staging.clone(),
+                binds: ws.passthrough.clone(),
+                cwd: ws.staging.join(rel),
+            });
+        }
         Some(ws)
     };
     let workspace_line = match &workspace {
         None => workspace_plan,
         Some(ws) => format!(
-            "staged copy at {} ({} files, {} KiB; left out: {})",
+            "{} at {} ({} entries{}; hidden: {})",
+            match ws.layout {
+                workspace::Layout::Copy => "staged copy",
+                workspace::Layout::Overlay { .. } => "overlay",
+            },
             ui::tildify(&ws.staging, &home),
-            ws.files_copied,
-            ws.bytes_copied / 1024,
+            ws.entries,
+            if ws.bytes_copied > 0 {
+                format!(", {} KiB copied", ws.bytes_copied / 1024)
+            } else {
+                String::new()
+            },
             if ws.excluded.is_empty() {
                 "-".to_string()
             } else {
@@ -258,10 +324,11 @@ fn run(cli: Cli) -> anyhow::Result<i32> {
         ),
     };
 
-    // The child starts where the user is (mapped into the staging copy), or at the project root.
+    // The child starts where the user is (mapped into the staging view), or at the project root.
+    // An overlay is only mounted inside the sandbox, so the trampoline changes directory itself.
     let base = policy.project_dir.clone();
     let child_cwd = match cwd.strip_prefix(&project_dir) {
-        Ok(rel) if base.join(rel).is_dir() => base.join(rel),
+        Ok(rel) if policy.overlay.is_none() && base.join(rel).is_dir() => base.join(rel),
         _ => base,
     };
     let launch = LaunchSpec {
@@ -305,13 +372,13 @@ fn run(cli: Cli) -> anyhow::Result<i32> {
         eprint!("{}", ui::network_summary(&proxy.stop()));
     }
     if let Some(ws) = workspace {
-        finish_workspace(ws, cli.on_exit, code)?;
+        finish_workspace(ws, cli.on_exit, Some(code))?;
     }
     Ok(code)
 }
 
 /// Summarize the staging copy's changes and apply, discard or keep them.
-fn finish_workspace(ws: Workspace, on_exit: OnExit, exit_code: i32) -> anyhow::Result<()> {
+fn finish_workspace(ws: Workspace, on_exit: OnExit, exit_code: Option<i32>) -> anyhow::Result<()> {
     let changes = ws.changes()?;
     eprint!("{}", ui::workspace_summary(&ws, &changes, exit_code));
     if changes.is_empty() {
@@ -426,4 +493,20 @@ fn init(project_dir: &Path, trust: &TrustStore) -> anyhow::Result<i32> {
     trust.trust(project_dir, &text)?;
     eprintln!("airlock: wrote {} and marked it trusted", path.display());
     Ok(0)
+}
+
+/// Can an overlay workspace be mounted for `project` on this host?
+#[cfg(target_os = "linux")]
+fn overlay_supported(cache_dir: &Path, project: &Path) -> Result<(), String> {
+    let root = workspace::root_for(cache_dir, project);
+    let internal = root.join(".airlock");
+    sandbox::linux::overlay_options(project, &internal.join("upper"), &internal.join("work"))?;
+    let parent = cache_dir.join("workspaces");
+    fs::create_dir_all(&parent).map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+    sandbox::linux::overlay_available(&parent)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn overlay_supported(_cache_dir: &Path, _project: &Path) -> Result<(), String> {
+    Err("overlay workspaces need Linux".into())
 }

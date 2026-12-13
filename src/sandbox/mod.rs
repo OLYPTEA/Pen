@@ -71,6 +71,24 @@ pub struct SandboxPolicy {
     pub allow_keychain: bool,
     pub network: NetworkPolicy,
     pub limits: ResourceLimits,
+    /// Linux only: mount an overlay at `project_dir` (in a private user+mount namespace) before
+    /// sandboxing. `None` for direct and copy-staged sessions.
+    pub overlay: Option<OverlaySpec>,
+}
+
+/// Overlay workspace mounted by the Linux trampoline: the real project is the read-only lower
+/// layer, the command's writes land in `upper`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OverlaySpec {
+    pub lower: PathBuf,
+    pub upper: PathBuf,
+    pub work: PathBuf,
+    /// Mount point; equals `SandboxPolicy::project_dir`.
+    pub merged: PathBuf,
+    /// Real top-level directories bind-mounted over `merged/<name>` (passthrough, not reviewed).
+    pub binds: Vec<PathBuf>,
+    /// Working directory for the command once the overlay is mounted.
+    pub cwd: PathBuf,
 }
 
 /// What to execute once the sandbox is in place.
@@ -213,6 +231,7 @@ pub(crate) mod test_support {
                 max_memory_bytes: None,
                 max_file_size_bytes: None,
             },
+            overlay: None,
         }
     }
 }
@@ -231,6 +250,14 @@ mod tests {
         ] {
             p.network.mode = mode;
             p.network.local_ports = vec![3000];
+            p.overlay = Some(OverlaySpec {
+                lower: "/p".into(),
+                upper: "/w/.airlock/upper".into(),
+                work: "/w/.airlock/work".into(),
+                merged: "/w/p".into(),
+                binds: vec!["/p/node_modules".into()],
+                cwd: "/w/p/src".into(),
+            });
             let text = toml::to_string(&p).unwrap();
             let back: SandboxPolicy = toml::from_str(&text).unwrap();
             assert_eq!(p, back, "{text}");

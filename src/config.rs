@@ -116,6 +116,19 @@ pub struct WorkspaceConfig {
     /// (dependency/build dirs). Writes to them are NOT transactional.
     /// Default: `workspace::DEFAULT_PASSTHROUGH`.
     pub passthrough: Option<Vec<String>>,
+    pub mode: Option<WorkspaceMode>,
+}
+
+/// How the staging workspace is built.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum WorkspaceMode {
+    /// Overlay where the kernel allows it (Linux), otherwise copy (default).
+    Auto,
+    /// Copy the project (copy-on-write where the filesystem supports it).
+    Copy,
+    /// Linux overlayfs in a private user namespace; fail if unavailable.
+    Overlay,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -301,6 +314,7 @@ impl ConfigFile {
             .or(self.sandbox.allow_unix_sockets);
         self.sandbox.allow_keychain = other.sandbox.allow_keychain.or(self.sandbox.allow_keychain);
         self.workspace.passthrough = other.workspace.passthrough.or(self.workspace.passthrough);
+        self.workspace.mode = other.workspace.mode.or(self.workspace.mode);
         self
     }
 }
@@ -530,6 +544,7 @@ scrub = []
 [workspace]
 # Top-level dirs linked instead of copied into the staging workspace (not transactional).
 # passthrough = ["node_modules", "target", ".venv", "venv"]
+# mode = "auto"           # or "copy" / "overlay" (Linux)
 
 [sandbox]
 # allow_unix_sockets = false

@@ -34,6 +34,22 @@ jobs:
       - run: .github/scripts/annotate-on-failure.sh clippy cargo clippy --all-targets -- -D warnings
       - run: .github/scripts/annotate-on-failure.sh "cargo test" cargo test
 
+  overlay:
+    # Ubuntu >= 23.10 restricts unprivileged user namespaces via AppArmor by default; lift that
+    # restriction so the overlay workspace (and auto mode's overlay path) is exercised for real.
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: overlay + transactional + review tests
+        env:
+          AIRLOCK_TEST_OVERLAY: "1"
+        run: .github/scripts/annotate-on-failure.sh "overlay tests" cargo test --test sandbox -- overlay tx_ review proxy
+
   cross-check:
     runs-on: ubuntu-24.04
     defaults:
