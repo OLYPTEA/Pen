@@ -46,7 +46,8 @@ config.rs          TOML schema; built-in defaults < ~/.config/airlock/config.tom
 policy.rs          resolves everything into a concrete, canonicalized SandboxPolicy + child env
 sandbox/mod.rs     SandboxPolicy types, SandboxBackend trait, host backend selection
 sandbox/linux.rs   Landlock rule planner (pure, testable anywhere) + enforcement (cfg linux):
-                   Landlock ABI v1–v5, seccomp filter, setrlimit, self-exec trampoline
+                   Landlock ABI v1 mandatory, best effort up to v10; seccomp filter (x32 syscalls
+                   rejected on x86_64), setrlimit, self-exec trampoline
 sandbox/macos.rs   Seatbelt profile generator (pure, testable anywhere) + sandbox-exec launcher (cfg macos)
 ui.rs              pre-run banner, dry-run report (post-run summary/prompt is M2)
 proxy.rs           M2 placeholder
@@ -108,7 +109,6 @@ M2's staging workspace removes most splits (denied files simply won't exist in t
 ## Known limitations (M1)
 
 - Network is not domain-filtered yet (M2). Default is unrestricted, with a warning.
-- Linux: seccomp filter does not cover the x32 syscall ABI (disabled on mainstream distro kernels).
 - Linux: `RLIMIT_NPROC` is per-user, not per-sandbox.
 - Linux: rename-over (atomic save) of files directly in a split directory fails, e.g. `~/.claude.json`.
 - macOS: Seatbelt (`sandbox-exec`) is deprecated by Apple but still the only unprivileged option.

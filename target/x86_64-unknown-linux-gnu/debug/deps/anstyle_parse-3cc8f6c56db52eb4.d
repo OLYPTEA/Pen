@@ -1,9 +1,0 @@
-C:\Users\minec\Documents\Pen\target\x86_64-unknown-linux-gnu\debug\deps\anstyle_parse-3cc8f6c56db52eb4.d: C:\Users\minec\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\anstyle-parse-1.0.1\src\lib.rs C:\Users\minec\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\anstyle-parse-1.0.1\src\params.rs C:\Users\minec\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\anstyle-parse-1.0.1\src\state\mod.rs C:\Users\minec\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\anstyle-parse-1.0.1\src\state\definitions.rs C:\Users\minec\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\anstyle-parse-1.0.1\src\state\table.rs
-
-C:\Users\minec\Documents\Pen\target\x86_64-unknown-linux-gnu\debug\deps\libanstyle_parse-3cc8f6c56db52eb4.rmeta: C:\Users\minec\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\anstyle-parse-1.0.1\src\lib.rs C:\Users\minec\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\anstyle-parse-1.0.1\src\params.rs C:\Users\minec\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\anstyle-parse-1.0.1\src\state\mod.rs C:\Users\minec\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\anstyle-parse-1.0.1\src\state\definitions.rs C:\Users\minec\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\anstyle-parse-1.0.1\src\state\table.rs
-
-C:\Users\minec\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\anstyle-parse-1.0.1\src\lib.rs:
-C:\Users\minec\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\anstyle-parse-1.0.1\src\params.rs:
-C:\Users\minec\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\anstyle-parse-1.0.1\src\state\mod.rs:
-C:\Users\minec\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\anstyle-parse-1.0.1\src\state\definitions.rs:
-C:\Users\minec\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\anstyle-parse-1.0.1\src\state\table.rs:
