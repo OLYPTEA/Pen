@@ -93,17 +93,14 @@ fn is_executable(path: &Path) -> bool {
     let Ok(meta) = fs::metadata(path) else {
         return false;
     };
-    if !meta.is_file() {
-        return false;
-    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        meta.permissions().mode() & 0o111 != 0
+        meta.is_file() && meta.permissions().mode() & 0o111 != 0
     }
     #[cfg(not(unix))]
     {
-        true
+        meta.is_file()
     }
 }
 
@@ -328,8 +325,15 @@ pub fn resolve(inp: &PolicyInput<'_>) -> Result<Resolved, PolicyError> {
         .map(|s| s.to_string())
         .chain(inp.config.filesystem.protect.iter().cloned());
     for spec in protect_specs {
-        if let Some(p) = parse_spec(&spec)?.resolve(home, project) {
-            push_with_canonical(&mut protect, p);
+        // A pattern here would resolve to nothing and silently protect nothing: refuse it.
+        match parse_spec(&spec)?.resolve(home, project) {
+            Some(p) => push_with_canonical(&mut protect, p),
+            None => {
+                return Err(PolicyError::InvalidPath {
+                    spec,
+                    reason: "protect entries must be paths; use ./name for a project-root file",
+                })
+            }
         }
     }
 
@@ -640,6 +644,8 @@ mod tests {
         assert!(p.deny.contains(&fx.home.join(".aws")));
         assert!(p.deny_patterns.contains(&".env".to_string()));
         assert!(p.protect.contains(&fx.project.join(".git/hooks")));
+        assert!(p.protect.contains(&fx.project.join(".git/config")));
+        assert!(p.protect.contains(&fx.project.join(".airlock.toml")));
         assert!(p.protect.contains(&fx.config_dir));
         assert_eq!(p.network.mode, NetworkMode::Unrestricted);
         assert_eq!(p.limits.max_processes, Some(DEFAULT_MAX_PROCESSES));

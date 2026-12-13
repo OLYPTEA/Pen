@@ -44,7 +44,8 @@ pub const BUILTIN_DENY_PATTERNS: &[&str] = &[".env", ".env.*"];
 /// `.git/hooks` and `.git/config` (core.hooksPath, core.fsmonitor, filters) both execute code
 /// outside the sandbox on the user's next git command; `.airlock.toml` is the policy itself.
 /// The global config dir (including the trust store) is added at runtime.
-pub const BUILTIN_PROTECT: &[&str] = &[".git/hooks", ".git/config", LOCAL_CONFIG_FILE];
+/// Entries must be paths (`./name` for project-root files), never bare file-name patterns.
+pub const BUILTIN_PROTECT: &[&str] = &[".git/hooks", ".git/config", "./.airlock.toml"];
 
 /// Environment variables removed from the child (`*` suffix = prefix match).
 /// Agent API keys (ANTHROPIC_API_KEY, OPENAI_API_KEY, …) are deliberately kept.
