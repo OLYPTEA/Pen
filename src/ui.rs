@@ -1,5 +1,5 @@
-//! Terminal output: pre-run banner, `--dry-run` report, trust prompt.
-//! (The post-run audit summary and `[A]pply / [D]iff / [R]ollback` prompt arrive with M2.)
+//! Terminal output: pre-run banner, `--dry-run` report, trust prompt, post-run workspace
+//! summary and the `[A]pply / [D]iff / [R]ollback / [K]eep` prompt.
 
 use std::fmt::Write as _;
 use std::io::{self, BufRead as _, Write as _};
@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 use crate::detector::Detection;
 use crate::sandbox::{NetworkMode, SandboxPolicy};
+use crate::workspace::{Change, ChangeKind, EntryKind, Workspace};
 
 /// Replace terminal control characters (escape sequences in a hostile `.airlock.toml`, odd file
 /// names) before echoing untrusted text.
@@ -59,6 +60,8 @@ pub struct BannerInput<'a> {
     pub scrubbed_env: &'a [String],
     pub notes: &'a [String],
     pub verbose: bool,
+    /// One-line description of the workspace mode (staging path or "direct").
+    pub workspace: String,
 }
 
 /// Short pre-run summary (stderr).
@@ -102,6 +105,7 @@ pub fn banner(b: &BannerInput<'_>) -> String {
         p.deny_patterns.join(" ")
     );
     let _ = writeln!(out, "airlock: network  {}", network_line(p));
+    let _ = writeln!(out, "airlock: changes  {}", sanitize(&b.workspace));
     if !b.scrubbed_env.is_empty() {
         let _ = writeln!(
             out,
@@ -164,6 +168,7 @@ pub fn dry_run_report(
         b.detection.agent.map(|a| a.name()).unwrap_or("-")
     );
     let _ = writeln!(out, "  local config: {local_config}");
+    let _ = writeln!(out, "  changes:      {}", sanitize(&b.workspace));
     let section = |out: &mut String, title: &str, items: &[PathBuf]| {
         let _ = writeln!(out, "\n{title}:");
         if items.is_empty() {
@@ -261,6 +266,136 @@ pub fn confirm_trust(path: &Path, content: &str) -> io::Result<bool> {
     let mut answer = String::new();
     io::stdin().lock().read_line(&mut answer)?;
     Ok(matches!(answer.trim(), "y" | "Y" | "yes" | "YES" | "Yes"))
+}
+
+/// Post-run summary of the staging workspace (stderr).
+pub fn workspace_summary(ws: &Workspace, changes: &[Change], exit_code: i32) -> String {
+    const MAX_LISTED: usize = 100;
+    let mut out = String::new();
+    let _ = writeln!(out, "\nairlock: command exited with code {exit_code}");
+    if changes.is_empty() {
+        let _ = writeln!(out, "airlock: no changes to the project");
+        return out;
+    }
+    let (blocked, allowed): (Vec<&Change>, Vec<&Change>) =
+        changes.iter().partition(|c| c.blocked.is_some());
+    let is_git = |c: &&Change| c.rel.starts_with(".git");
+    let (git, other): (Vec<&Change>, Vec<&Change>) = allowed.into_iter().partition(is_git);
+    let count = |k: ChangeKind| other.iter().filter(|c| c.kind == k).count();
+    let _ = writeln!(
+        out,
+        "airlock: {} created, {} modified, {} deleted{}",
+        count(ChangeKind::Created),
+        count(ChangeKind::Modified),
+        count(ChangeKind::Deleted),
+        if git.is_empty() {
+            String::new()
+        } else {
+            format!(", plus {} git metadata changes", git.len())
+        }
+    );
+    for c in other.iter().take(MAX_LISTED) {
+        let _ = writeln!(out, "  {}", change_line(ws, c));
+    }
+    if other.len() > MAX_LISTED {
+        let _ = writeln!(out, "  ... and {} more", other.len() - MAX_LISTED);
+    }
+    if !blocked.is_empty() {
+        let _ = writeln!(out, "airlock: blocked, never applied ({}):", blocked.len());
+        for c in blocked.iter().take(MAX_LISTED) {
+            let why = c.blocked.map(|b| b.describe()).unwrap_or_default();
+            let _ = writeln!(
+                out,
+                "  {} {}  ({why})",
+                kind_letter(c.kind),
+                sanitize(&c.rel.display().to_string())
+            );
+        }
+    }
+    if !ws.passthrough.is_empty() {
+        let names: Vec<String> = ws
+            .passthrough
+            .iter()
+            .filter_map(|p| p.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .collect();
+        let _ = writeln!(
+            out,
+            "airlock: note: {} were modified in place (passthrough, not reviewed)",
+            names.join(", ")
+        );
+    }
+    out
+}
+
+fn kind_letter(k: ChangeKind) -> char {
+    match k {
+        ChangeKind::Created => 'A',
+        ChangeKind::Modified => 'M',
+        ChangeKind::Deleted => 'D',
+    }
+}
+
+fn change_line(ws: &Workspace, c: &Change) -> String {
+    let mut name = sanitize(&c.rel.display().to_string());
+    match c.entry {
+        EntryKind::Dir => name.push('/'),
+        EntryKind::Symlink => name.push_str(" (symlink)"),
+        EntryKind::File => {}
+    }
+    let detail = if c.bulk {
+        "  (new dependency/build directory, applied as a whole)".to_string()
+    } else {
+        ws.line_stats(c)
+            .map(|(ins, del)| format!("  +{ins} -{del}"))
+            .unwrap_or_default()
+    };
+    format!("{} {name}{detail}", kind_letter(c.kind))
+}
+
+/// Answer to the post-run prompt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Review {
+    Apply,
+    Diff,
+    Discard,
+    Keep,
+}
+
+/// Ask what to do with the workspace. End of input means "keep" (the safe choice).
+pub fn ask_review() -> io::Result<Review> {
+    loop {
+        let mut err = io::stderr().lock();
+        write!(
+            err,
+            "airlock: [A]pply  [D]iff  [R]ollback (discard)  [K]eep for later > "
+        )?;
+        err.flush()?;
+        drop(err);
+        let mut answer = String::new();
+        if io::stdin().lock().read_line(&mut answer)? == 0 {
+            return Ok(Review::Keep);
+        }
+        match answer.trim().to_ascii_lowercase().as_str() {
+            "a" | "apply" => return Ok(Review::Apply),
+            "d" | "diff" => return Ok(Review::Diff),
+            "r" | "rollback" | "discard" => return Ok(Review::Discard),
+            "k" | "keep" => return Ok(Review::Keep),
+            _ => eprintln!("airlock: please answer a, d, r or k"),
+        }
+    }
+}
+
+/// Full diff of every change, blocked ones flagged (stdout).
+pub fn workspace_diff(ws: &Workspace, changes: &[Change]) -> String {
+    let mut out = String::new();
+    for c in changes {
+        if let Some(b) = c.blocked {
+            let _ = writeln!(out, "### BLOCKED ({}) - will not be applied", b.describe());
+        }
+        out.push_str(&sanitize(&ws.diff(c)));
+    }
+    out
 }
 
 pub fn warn_unsandboxed(reason: &str) {

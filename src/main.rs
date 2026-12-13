@@ -33,10 +33,12 @@ use std::process::ExitCode;
 use anyhow::{bail, Context as _};
 use clap::Parser as _;
 
-use crate::cli::Cli;
+use crate::cli::{Cli, OnExit};
 use crate::config::{ConfigFile, TrustStore, GLOBAL_CONFIG_FILE, LOCAL_CONFIG_FILE};
 use crate::policy::PolicyInput;
 use crate::sandbox::{LaunchSpec, EXIT_AIRLOCK_ERROR};
+use crate::ui::Review;
+use crate::workspace::Workspace;
 
 fn main() -> ExitCode {
     let args: Vec<OsString> = std::env::args_os().collect();
@@ -127,7 +129,7 @@ fn run(cli: Cli) -> anyhow::Result<i32> {
         temp_dir: &temp_dir,
         create_missing: !cli.dry_run,
     })?;
-    let policy = resolved.policy;
+    let mut policy = resolved.policy;
     let (env, scrubbed) =
         policy::build_env(std::env::vars_os(), &config.env, &detection, &temp_dir);
 
@@ -137,18 +139,36 @@ fn run(cli: Cli) -> anyhow::Result<i32> {
         .map(|b| b.name())
         .unwrap_or("none (unsupported OS)");
 
-    let mut banner = ui::BannerInput {
-        backend: backend_name,
-        capabilities: &[],
-        policy: &policy,
-        detection: &detection,
-        home: &home,
-        scrubbed_env: &scrubbed,
-        notes: &resolved.notes,
-        verbose: cli.verbose,
+    let xdg_cache = std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from);
+    let cache_dir = config::cache_dir(&home, xdg_cache.as_deref());
+    let passthrough: Vec<String> = config.workspace.passthrough.clone().unwrap_or_else(|| {
+        workspace::DEFAULT_PASSTHROUGH
+            .iter()
+            .map(|s| s.to_string())
+            .collect()
+    });
+    let workspace_plan = if cli.direct {
+        "DIRECT - the command modifies the project itself (--direct)".to_string()
+    } else {
+        format!(
+            "staged in {}, reviewed on exit (passthrough, not reviewed: {})",
+            ui::tildify(&workspace::root_for(&cache_dir, &project_dir), &home),
+            passthrough.join(", ")
+        )
     };
 
     if cli.dry_run {
+        let banner = ui::BannerInput {
+            backend: backend_name,
+            capabilities: &[],
+            policy: &policy,
+            detection: &detection,
+            home: &home,
+            scrubbed_env: &scrubbed,
+            notes: &resolved.notes,
+            verbose: cli.verbose,
+            workspace: workspace_plan,
+        };
         let plan = match &backend {
             Some(b) => b.describe(&policy).map_err(|e| e.to_string()),
             None => Err(format!("no sandbox backend for {}", std::env::consts::OS)),
@@ -157,30 +177,13 @@ fn run(cli: Cli) -> anyhow::Result<i32> {
         return Ok(0);
     }
 
-    // The child starts where the user is, unless that is outside the sandboxed project.
-    let child_cwd = if cwd.starts_with(&project_dir) {
-        cwd.clone()
-    } else {
-        project_dir.clone()
-    };
-    let launch = LaunchSpec {
-        program,
-        argv0: cmd_name.clone(),
-        args: cmd_args.to_vec(),
-        env,
-        cwd: child_cwd,
-    };
-
-    let code = match &backend {
+    // Check the host can enforce the policy before touching the disk.
+    let capabilities: Option<Vec<String>> = match &backend {
         Some(b) => match b.probe(&policy) {
-            Ok(caps) => {
-                banner.capabilities = &caps;
-                eprint!("{}", ui::banner(&banner));
-                b.run(&policy, &launch)?
-            }
+            Ok(caps) => Some(caps),
             Err(e) if cli.unsafe_fallback => {
                 ui::warn_unsandboxed(&e.to_string());
-                sandbox::run_unsandboxed(&launch)?
+                None
             }
             Err(e) => {
                 return Err(e).context(
@@ -190,7 +193,7 @@ fn run(cli: Cli) -> anyhow::Result<i32> {
         },
         None if cli.unsafe_fallback => {
             ui::warn_unsandboxed(&format!("no sandbox backend for {}", std::env::consts::OS));
-            sandbox::run_unsandboxed(&launch)?
+            None
         }
         None => bail!(
             "no sandbox backend for {}; airlock supports Linux (Landlock) and macOS (Seatbelt). \
@@ -198,9 +201,147 @@ fn run(cli: Cli) -> anyhow::Result<i32> {
             std::env::consts::OS
         ),
     };
+
+    // Transactional mode: the command works on a staging copy that never contains denied files.
+    let workspace = if cli.direct {
+        None
+    } else {
+        let rules = workspace::Rules {
+            deny: policy.deny.clone(),
+            deny_patterns: policy.deny_patterns.clone(),
+            protect: policy.protect.clone(),
+            passthrough,
+        };
+        let ws = Workspace::create(&project_dir, &cache_dir, rules, cli.discard_pending)?;
+        policy.project_dir = ws.staging.clone();
+        policy.read_write.extend(ws.passthrough.iter().cloned());
+        Some(ws)
+    };
+    let workspace_line = match &workspace {
+        None => workspace_plan,
+        Some(ws) => format!(
+            "staged copy at {} ({} files, {} KiB; left out: {})",
+            ui::tildify(&ws.staging, &home),
+            ws.files_copied,
+            ws.bytes_copied / 1024,
+            if ws.excluded.is_empty() {
+                "-".to_string()
+            } else {
+                ws.excluded
+                    .iter()
+                    .map(|p| p.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            }
+        ),
+    };
+
+    // The child starts where the user is (mapped into the staging copy), or at the project root.
+    let base = policy.project_dir.clone();
+    let child_cwd = match cwd.strip_prefix(&project_dir) {
+        Ok(rel) if base.join(rel).is_dir() => base.join(rel),
+        _ => base,
+    };
+    let launch = LaunchSpec {
+        program,
+        argv0: cmd_name.clone(),
+        args: cmd_args.to_vec(),
+        env,
+        cwd: child_cwd,
+    };
+
+    let run_result = match (&backend, &capabilities) {
+        (Some(b), Some(caps)) => {
+            let banner = ui::BannerInput {
+                backend: backend_name,
+                capabilities: caps,
+                policy: &policy,
+                detection: &detection,
+                home: &home,
+                scrubbed_env: &scrubbed,
+                notes: &resolved.notes,
+                verbose: cli.verbose,
+                workspace: workspace_line,
+            };
+            eprint!("{}", ui::banner(&banner));
+            b.run(&policy, &launch)
+        }
+        _ => sandbox::run_unsandboxed(&launch),
+    };
+    let code = match run_result {
+        Ok(code) => code,
+        Err(e) => {
+            if let Some(ws) = workspace {
+                let _ = ws.remove();
+            }
+            return Err(e.into());
+        }
+    };
     // Best effort: files the command made undeletable are left behind in the temp dir.
     let _ = session_tmp.close();
+    if let Some(ws) = workspace {
+        finish_workspace(ws, cli.on_exit, code)?;
+    }
     Ok(code)
+}
+
+/// Summarize the staging copy's changes and apply, discard or keep them.
+fn finish_workspace(ws: Workspace, on_exit: OnExit, exit_code: i32) -> anyhow::Result<()> {
+    let changes = ws.changes()?;
+    eprint!("{}", ui::workspace_summary(&ws, &changes, exit_code));
+    if changes.is_empty() {
+        ws.remove()?;
+        return Ok(());
+    }
+    let interactive = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
+    let decision = match on_exit {
+        OnExit::Apply => Review::Apply,
+        OnExit::Discard => Review::Discard,
+        OnExit::Prompt if !interactive => Review::Keep,
+        OnExit::Prompt => loop {
+            match ui::ask_review().context("cannot read your answer")? {
+                Review::Diff => print!("{}", ui::workspace_diff(&ws, &changes)),
+                other => break other,
+            }
+        },
+    };
+    let staging = ws.staging.display().to_string();
+    match decision {
+        Review::Apply => {
+            let report = ws
+                .apply(&changes)
+                .with_context(|| format!("the staging copy is kept at {staging}"))?;
+            eprintln!(
+                "airlock: applied {} change(s) to the project",
+                report.applied
+            );
+            for (rel, why) in &report.skipped {
+                eprintln!(
+                    "airlock: not applied: {} ({})",
+                    ui::sanitize(&rel.display().to_string()),
+                    ui::sanitize(why)
+                );
+            }
+            if report.conflicts > 0 {
+                eprintln!(
+                    "airlock: {} change(s) conflicted; the staging copy is kept at {staging}. \
+                     Copy what you need, then start the next session with --discard-pending",
+                    report.conflicts
+                );
+                return Ok(());
+            }
+            ws.remove()?;
+        }
+        Review::Discard => {
+            ws.remove()?;
+            eprintln!("airlock: discarded every change; the project is untouched");
+        }
+        Review::Keep | Review::Diff => eprintln!(
+            "airlock: kept the staging copy at {staging}. The next session in this project \
+             needs --discard-pending (salvage what you need first)"
+        ),
+    }
+    Ok(())
 }
 
 /// Load `.airlock.toml`, applying it only if the user trusts its exact contents.

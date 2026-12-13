@@ -106,6 +106,16 @@ pub struct ConfigFile {
     pub env: EnvConfig,
     pub limits: LimitsConfig,
     pub sandbox: SandboxConfig,
+    pub workspace: WorkspaceConfig,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WorkspaceConfig {
+    /// Top-level project directories linked into the staging copy instead of copied
+    /// (dependency/build dirs). Writes to them are NOT transactional.
+    /// Default: `workspace::DEFAULT_PASSTHROUGH`.
+    pub passthrough: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -206,6 +216,21 @@ impl ConfigFile {
                 }
             }
         }
+        for name in self.workspace.passthrough.iter().flatten() {
+            let bad = name.is_empty()
+                || name == "."
+                || name == ".."
+                || name == ".git"
+                || name.contains(['/', '\\'])
+                || name.chars().any(char::is_control);
+            if bad {
+                return Err(ConfigError::Invalid {
+                    field: "workspace.passthrough",
+                    entry: name.clone(),
+                    reason: "expected a plain top-level directory name (not .git)",
+                });
+            }
+        }
         for domain in &self.network.allow_domains {
             if normalize_domain(domain).is_none() {
                 return Err(ConfigError::Invalid {
@@ -246,6 +271,7 @@ impl ConfigFile {
             .allow_unix_sockets
             .or(self.sandbox.allow_unix_sockets);
         self.sandbox.allow_keychain = other.sandbox.allow_keychain.or(self.sandbox.allow_keychain);
+        self.workspace.passthrough = other.workspace.passthrough.or(self.workspace.passthrough);
         self
     }
 }
@@ -351,6 +377,14 @@ pub fn normalize_domain(raw: &str) -> Option<String> {
     (!host.is_empty() && host.len() <= 253 && host.split('.').all(valid_label)).then_some(lower)
 }
 
+/// `$XDG_CACHE_HOME/airlock`, or `~/.cache/airlock` (staging workspaces live here).
+pub fn cache_dir(home: &Path, xdg_cache_home: Option<&Path>) -> PathBuf {
+    match xdg_cache_home {
+        Some(xdg) if xdg.is_absolute() => xdg.join("airlock"),
+        _ => home.join(".cache").join("airlock"),
+    }
+}
+
 /// `$XDG_CONFIG_HOME/airlock`, or `~/.config/airlock`.
 pub fn config_dir(home: &Path, xdg_config_home: Option<&Path>) -> PathBuf {
     match xdg_config_home {
@@ -415,7 +449,7 @@ impl TrustStore {
 }
 
 /// 64-bit FNV-1a, used only to derive trust-store file names (contents are compared in full).
-fn fnv1a(bytes: &[u8]) -> u64 {
+pub(crate) fn fnv1a(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| {
         (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
     })
@@ -460,6 +494,10 @@ scrub = []
 # max_processes = {DEFAULT_MAX_PROCESSES}
 # max_memory_mb = 8192
 # max_file_size_mb = 4096
+
+[workspace]
+# Top-level dirs linked instead of copied into the staging workspace (not transactional).
+# passthrough = ["node_modules", "target", ".venv", "venv"]
 
 [sandbox]
 # allow_unix_sockets = false

@@ -12,7 +12,9 @@ airlock [FLAGS] [--] <COMMAND> [ARGS...]
 | Milestone | Scope | State |
 |-----------|-------|-------|
 | M1 | CLI, ecosystem detection, config merge + trust, filesystem sandbox (Landlock / Seatbelt), seccomp + rlimits, env scrubbing | implemented |
-| M2 | Embedded domain-filtering HTTP/CONNECT proxy (`proxy.rs`), transactional CoW/overlay workspace (`workspace.rs`), post-run `[A]pply / [D]iff / [R]ollback` | **not started — wait for user go-ahead** |
+| M2a | Transactional workspace (`workspace.rs`): staging copy, diff, conflict-checked apply with rollback, `[A]pply / [D]iff / [R]ollback / [K]eep` prompt | implemented |
+| M2b | Embedded domain-filtering HTTP/CONNECT proxy (`proxy.rs`) | in progress |
+| M2c | Network audit in the post-run summary | not started |
 
 Until M2 lands, network is **not** domain-filtered: it is either unrestricted (default,
 with a loud warning) or fully blocked (`--no-net`).
@@ -49,9 +51,10 @@ sandbox/linux.rs   Landlock rule planner (pure, testable anywhere) + enforcement
                    Landlock ABI v1 mandatory, best effort up to v10; seccomp filter (x32 syscalls
                    rejected on x86_64), setrlimit, self-exec trampoline
 sandbox/macos.rs   Seatbelt profile generator (pure, testable anywhere) + sandbox-exec launcher (cfg macos)
-ui.rs              pre-run banner, dry-run report (post-run summary/prompt is M2)
-proxy.rs           M2 placeholder
-workspace.rs       M2 placeholder
+ui.rs              pre-run banner, dry-run report, post-run summary and review prompt
+proxy.rs           M2b placeholder
+workspace.rs       staging copy (std::fs::copy = clonefile/reflink where available), baseline,
+                   change detection, apply (conflicts skipped, backups, rollback), diffs
 ```
 
 ### Process model
@@ -81,7 +84,22 @@ child gets its own rule, recursively. Consequences:
 - `.env`-style basename patterns are matched by walking the project tree (skipping `node_modules`,
   `target`, `.venv`, … — see `SKIP_PATTERN_WALK`).
 
-M2's staging workspace removes most splits (denied files simply won't exist in the staging copy).
+These splits only matter in `--direct` mode. In the default transactional mode the sandboxed
+project dir is the staging copy, which never contains denied files and is not split at all.
+
+### Transactional workspace (default; `--direct` disables it)
+
+- Staging copy at a stable per-project path `~/.cache/airlock/workspaces/<fnv(project)>/<name>`
+  (stable so agents keep per-directory memory). Its existence is the session lock: a leftover
+  workspace blocks the next run until `--discard-pending`.
+- Denied files are never copied in; changes to denied/protected paths are never applied back
+  (protection is enforced at apply time, so the staging root needs no carve-outs).
+- Passthrough dirs (`node_modules`, `target`, `.venv`, `venv`; `[workspace] passthrough`) are
+  symlinked to the real dirs: fast, but writes to them are immediate and not reviewed.
+- Apply: skips anything the user changed during the session (conflict) and never writes
+  through a symlink in the real project; backs up before overwriting/deleting; any I/O failure
+  rolls everything back. Conflicts keep the workspace so nothing is lost.
+- `--on-exit prompt|apply|discard`; without a terminal, `prompt` keeps the workspace.
 
 ## Security invariants — do not break
 

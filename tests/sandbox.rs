@@ -52,6 +52,13 @@ fn fixture() -> Fixture {
 }
 
 fn airlock_cmd(fx: &Fixture, flags: &[&str], program: &str, script: &str) -> Command {
+    // The M1 enforcement tests exercise the sandbox directly on the project.
+    let mut all = vec!["--direct"];
+    all.extend_from_slice(flags);
+    base_cmd(fx, &all, program, script)
+}
+
+fn base_cmd(fx: &Fixture, flags: &[&str], program: &str, script: &str) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_airlock"));
     cmd.args(flags)
         .arg("--")
@@ -60,12 +67,28 @@ fn airlock_cmd(fx: &Fixture, flags: &[&str], program: &str, script: &str) -> Com
         .arg(script)
         .current_dir(&fx.project)
         .env("HOME", &fx.home)
-        .env("XDG_CONFIG_HOME", fx.home.join(".config"));
+        .env("XDG_CONFIG_HOME", fx.home.join(".config"))
+        .env("XDG_CACHE_HOME", fx.home.join(".cache"));
     cmd
 }
 
 fn airlock(fx: &Fixture, flags: &[&str], script: &str) -> Output {
     airlock_cmd(fx, flags, "/bin/sh", script).output().unwrap()
+}
+
+/// Transactional (default) mode: the command runs in a staging copy.
+fn airlock_tx(fx: &Fixture, flags: &[&str], script: &str) -> Output {
+    base_cmd(fx, flags, "/bin/sh", script).output().unwrap()
+}
+
+fn workspaces_dir(fx: &Fixture) -> PathBuf {
+    fx.home.join(".cache/airlock/workspaces")
+}
+
+fn workspace_count(fx: &Fixture) -> usize {
+    fs::read_dir(workspaces_dir(fx))
+        .map(|d| d.count())
+        .unwrap_or(0)
 }
 
 fn text(bytes: &[u8]) -> String {
@@ -332,4 +355,168 @@ fn no_net_blocks_sockets() {
         !stderr.contains("Operation not permitted") && !stderr.contains("Permission denied"),
         "network unexpectedly blocked:\n{stderr}"
     );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Transactional workspace (default mode)
+// ---------------------------------------------------------------------------------------------
+
+const EDIT_SCRIPT: &str = "echo new > NEW.md && echo more >> README.md && rm src/lib.rs \
+                           && mkdir -p d/e && echo f > d/e/f.txt";
+
+#[test]
+fn tx_staging_copy_has_no_denied_files() {
+    let fx = fixture();
+    let out = airlock_tx(
+        &fx,
+        &["--on-exit", "discard"],
+        "ls -a; cat .env; cat sub/.env.local; pwd",
+    );
+    assert_sandboxed(&out);
+    let stdout = text(&out.stdout);
+    let stderr = text(&out.stderr);
+    assert!(stdout.contains("README.md"), "{stdout}");
+    assert!(
+        !stdout.contains(".env"),
+        "denied file visible in staging:\n{stdout}"
+    );
+    assert!(!stdout.contains(ENV_SENTINEL) && !stdout.contains(NESTED_SENTINEL));
+    assert!(stderr.contains("No such file"), "{stderr}");
+    // The command ran in the staging copy, not the real project.
+    assert!(stdout.contains(".cache/airlock/workspaces"), "{stdout}");
+}
+
+#[test]
+fn tx_real_project_is_unreachable_from_staging() {
+    let fx = fixture();
+    let real_env = fx.project.join(".env");
+    let real_readme = fx.project.join("README.md");
+    let out = airlock_tx(
+        &fx,
+        &["--on-exit", "discard"],
+        &format!(
+            "cat '{}'; echo hacked >> '{}'",
+            real_env.display(),
+            real_readme.display()
+        ),
+    );
+    assert_access_denied(&out, ENV_SENTINEL);
+    assert_eq!(
+        fs::read_to_string(&real_readme).unwrap(),
+        "hello from the project"
+    );
+}
+
+#[test]
+fn tx_apply_brings_changes_back() {
+    let fx = fixture();
+    let out = airlock_tx(&fx, &["--on-exit", "apply"], EDIT_SCRIPT);
+    assert_sandboxed(&out);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert_eq!(
+        fs::read_to_string(fx.project.join("NEW.md")).unwrap(),
+        "new\n"
+    );
+    assert!(fs::read_to_string(fx.project.join("README.md"))
+        .unwrap()
+        .ends_with("more\n"));
+    assert!(!fx.project.join("src/lib.rs").exists());
+    assert_eq!(
+        fs::read_to_string(fx.project.join("d/e/f.txt")).unwrap(),
+        "f\n"
+    );
+    assert_eq!(
+        fs::read_to_string(fx.project.join(".env")).unwrap(),
+        ENV_SENTINEL
+    );
+    assert_eq!(workspace_count(&fx), 0, "workspace not cleaned up");
+    let stderr = text(&out.stderr);
+    assert!(stderr.contains("M README.md"), "{stderr}");
+    assert!(stderr.contains("applied"), "{stderr}");
+}
+
+#[test]
+fn tx_discard_leaves_project_untouched() {
+    let fx = fixture();
+    let out = airlock_tx(&fx, &["--on-exit", "discard"], EDIT_SCRIPT);
+    assert_sandboxed(&out);
+    assert!(!fx.project.join("NEW.md").exists());
+    assert!(fx.project.join("src/lib.rs").exists());
+    assert_eq!(
+        fs::read_to_string(fx.project.join("README.md")).unwrap(),
+        "hello from the project"
+    );
+    assert_eq!(workspace_count(&fx), 0);
+}
+
+#[test]
+fn tx_never_applies_denied_or_protected_changes() {
+    let fx = fixture();
+    let out = airlock_tx(
+        &fx,
+        &["--on-exit", "apply"],
+        "echo evil > .git/hooks/pre-commit; echo '[core]' >> .git/config; \
+         echo AGENT=1 > .env; echo x > .airlock.toml; echo ok > ok.txt",
+    );
+    assert_sandboxed(&out);
+    assert!(fx.project.join("ok.txt").exists());
+    assert!(!fx.project.join(".git/hooks/pre-commit").exists());
+    assert_eq!(
+        fs::read_to_string(fx.project.join(".git/config")).unwrap(),
+        "[core]\n"
+    );
+    assert_eq!(
+        fs::read_to_string(fx.project.join(".env")).unwrap(),
+        ENV_SENTINEL
+    );
+    assert!(!fx.project.join(".airlock.toml").exists());
+    let stderr = text(&out.stderr);
+    assert!(stderr.contains("blocked, never applied"), "{stderr}");
+}
+
+#[test]
+fn tx_without_a_terminal_keeps_changes_pending() {
+    let fx = fixture();
+    // Default --on-exit prompt, but no terminal: keep the staging copy, apply nothing.
+    let out = airlock_tx(&fx, &[], "echo wip > wip.txt");
+    assert_sandboxed(&out);
+    assert!(!fx.project.join("wip.txt").exists());
+    assert!(text(&out.stderr).contains("kept the staging copy"));
+    assert_eq!(workspace_count(&fx), 1);
+
+    // The next session refuses to start until the pending workspace is dealt with...
+    let blocked = airlock_tx(&fx, &["--on-exit", "discard"], "true");
+    assert_eq!(blocked.status.code(), Some(125));
+    assert!(text(&blocked.stderr).contains("--discard-pending"));
+
+    // ...and --discard-pending clears it.
+    let fresh = airlock_tx(&fx, &["--discard-pending", "--on-exit", "discard"], "ls");
+    assert_sandboxed(&fresh);
+    assert!(!text(&fresh.stdout).contains("wip.txt"));
+    assert_eq!(workspace_count(&fx), 0);
+}
+
+#[test]
+fn tx_creating_files_at_the_project_root_works() {
+    // Unlike direct mode on Linux, the staging root is not split by carve-outs.
+    let fx = fixture();
+    let out = airlock_tx(
+        &fx,
+        &["--on-exit", "apply"],
+        "mkdir newdir && echo r > ROOT.txt && cat ROOT.txt",
+    );
+    assert_sandboxed(&out);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert!(fx.project.join("newdir").is_dir());
+    assert_eq!(
+        fs::read_to_string(fx.project.join("ROOT.txt")).unwrap(),
+        "r\n"
+    );
+}
+
+#[test]
+fn tx_exit_code_is_kept_after_review() {
+    let fx = fixture();
+    let out = airlock_tx(&fx, &["--on-exit", "discard"], "echo x > y.txt; exit 3");
+    assert_eq!(out.status.code(), Some(3));
 }

@@ -3,9 +3,23 @@
 use std::ffi::OsString;
 use std::path::PathBuf;
 
-use clap::Parser;
+use clap::{Parser, ValueEnum};
+
+/// What to do with the staging workspace when the command exits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum OnExit {
+    /// Show the summary and ask; without a terminal, keep the workspace for later.
+    Prompt,
+    /// Apply every non-blocked change without asking.
+    Apply,
+    /// Throw every change away.
+    Discard,
+}
 
 /// Run an autonomous coding agent (or any command) inside a fail-closed, OS-native sandbox.
+///
+/// By default the command works on a staging copy of the project; when it exits you review the
+/// changes and apply or discard them.
 ///
 /// Examples:
 ///   airlock claude
@@ -17,6 +31,18 @@ pub struct Cli {
     /// Print the resolved sandbox policy and exit without running anything.
     #[arg(long)]
     pub dry_run: bool,
+
+    /// Let the command modify the project directly instead of a staging copy.
+    #[arg(long)]
+    pub direct: bool,
+
+    /// What to do with the staging copy's changes when the command exits.
+    #[arg(long, value_enum, default_value_t = OnExit::Prompt, value_name = "ACTION")]
+    pub on_exit: OnExit,
+
+    /// Delete a staging workspace left behind by a previous session before starting.
+    #[arg(long)]
+    pub discard_pending: bool,
 
     /// Allow an extra outbound domain (repeatable). Enforced once the M2 proxy lands.
     #[arg(long = "allow-domain", value_name = "DOMAIN")]
@@ -92,6 +118,17 @@ mod tests {
         assert!(parse(&[]).is_err());
         assert!(parse(&["--init"]).unwrap().init);
         assert!(parse(&["--init", "claude"]).is_err());
+    }
+
+    #[test]
+    fn workspace_flags() {
+        let cli = parse(&["claude"]).unwrap();
+        assert!(!cli.direct);
+        assert_eq!(cli.on_exit, OnExit::Prompt);
+        let cli = parse(&["--on-exit", "apply", "--discard-pending", "claude"]).unwrap();
+        assert_eq!(cli.on_exit, OnExit::Apply);
+        assert!(cli.discard_pending);
+        assert!(parse(&["--on-exit", "maybe", "claude"]).is_err());
     }
 
     #[test]
