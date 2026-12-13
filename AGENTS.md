@@ -1,0 +1,123 @@
+# Airlock — agent guide
+
+Airlock (`airlock`) is a single-binary Rust CLI that wraps autonomous coding agents
+(`Codex`, `gemini`, `codex`, `opencode`, or any command) in an OS-native sandbox:
+
+```
+airlock [FLAGS] [--] <COMMAND> [ARGS...]
+```
+
+## Status
+
+| Milestone | Scope | State |
+|-----------|-------|-------|
+| M1 | CLI, ecosystem detection, config merge + trust, filesystem sandbox (Landlock / Seatbelt), seccomp + rlimits, env scrubbing | implemented |
+| M2 | Embedded domain-filtering HTTP/CONNECT proxy (`proxy.rs`), transactional CoW/overlay workspace (`workspace.rs`), post-run `[A]pply / [D]iff / [R]ollback` | **not started — wait for user go-ahead** |
+
+Until M2 lands, network is **not** domain-filtered: it is either unrestricted (default,
+with a loud warning) or fully blocked (`--no-net`).
+
+## Build, check, test
+
+```bash
+cargo check                                      # host (any OS)
+cargo check --target x86_64-unknown-linux-gnu    # type-check Linux backend from any host
+cargo check --target aarch64-apple-darwin        # type-check macOS backend from any host
+cargo test                                       # unit tests everywhere; sandbox integration tests on Linux/macOS only
+cargo clippy --all-targets -- -D warnings
+cargo build --release --target x86_64-unknown-linux-musl   # static Linux binary
+```
+
+The primary dev machine is **Windows**, which has no sandbox backend. On Windows, `cargo test`
+runs only the platform-independent unit tests (detector, config, policy, Landlock rule
+planner, Seatbelt profile generator). The enforcement tests in `tests/sandbox.rs` are
+`cfg(linux|macos)` and must be run on a Linux (kernel ≥ 5.13 with Landlock enabled) or macOS
+host — CI (`.github/workflows/ci.yml`) does this. Never claim the sandbox is verified from a
+Windows-only run.
+
+## Architecture
+
+```
+main.rs            entrypoint; dispatches the hidden Linux trampoline, maps errors → exit codes
+cli.rs             clap derive: --dry-run, --allow-domain, --no-net, --init, --unsafe-fallback, ...
+detector.rs        project ecosystem (Cargo/npm/Python/CMake/Go) + agent detection → caches, domains
+config.rs          TOML schema; built-in defaults < ~/.config/airlock/config.toml < .airlock.toml < CLI;
+                   trust-on-first-use for .airlock.toml
+policy.rs          resolves everything into a concrete, canonicalized SandboxPolicy + child env
+sandbox/mod.rs     SandboxPolicy types, SandboxBackend trait, host backend selection
+sandbox/linux.rs   Landlock rule planner (pure, testable anywhere) + enforcement (cfg linux):
+                   Landlock ABI v1–v5, seccomp filter, setrlimit, self-exec trampoline
+sandbox/macos.rs   Seatbelt profile generator (pure, testable anywhere) + sandbox-exec launcher (cfg macos)
+ui.rs              pre-run banner, dry-run report (post-run summary/prompt is M2)
+proxy.rs           M2 placeholder
+workspace.rs       M2 placeholder
+```
+
+### Process model
+
+- The `airlock` parent process **is never sandboxed**; it resolves policy, spawns the child,
+  ignores SIGINT/SIGQUIT while waiting, and propagates the exit code. (M2 needs it alive for the
+  proxy and the post-run summary.)
+- **Linux:** the child is `airlock` re-executed as a trampoline (`argv[1] == "__airlock-sandbox-exec"`,
+  policy passed in env var `AIRLOCK_SANDBOX_POLICY`, removed before the final exec). The trampoline is
+  single-threaded, so it can allocate and report rich errors: it applies rlimits → Landlock →
+  seccomp, then `execve`s the command. We deliberately avoid `pre_exec` hooks (fork-safety in a
+  multi-threaded parent once tokio arrives in M2).
+- **macOS:** the child is `/usr/bin/sandbox-exec -p <profile> -D P0=... <cmd>`. All paths enter the
+  profile only through `-D` params, never by string interpolation (no SBPL injection).
+
+### Landlock carve-outs (important, Linux only)
+
+Landlock is allow-list only: a right granted on a directory applies to its entire subtree, and
+there is no "deny" rule. To deny `.env` inside the project we **split** every granted directory
+that has a denied/protected descendant: the directory itself gets `READ_DIR` only and each existing
+child gets its own rule, recursively. Consequences:
+
+- New entries cannot be created directly in a split directory (typically the project root, `.git/`,
+  and any directory holding a `.env`). Subdirectories without protected descendants are fully writable.
+- Symlinks are never granted during a split (access through them resolves to the target, which
+  must be granted on its own).
+- `.env`-style basename patterns are matched by walking the project tree (skipping `node_modules`,
+  `target`, `.venv`, … — see `SKIP_PATTERN_WALK`).
+
+M2's staging workspace removes most splits (denied files simply won't exist in the staging copy).
+
+## Security invariants — do not break
+
+1. **Fail-closed.** If sandbox setup fails, or the host cannot enforce the requested policy
+   (no Landlock, `--no-net` without a way to enforce it, unsupported OS), abort with a diagnostic
+   and exit code 125. Only `--unsafe-fallback` may run the command unsandboxed, and it must print a
+   loud warning.
+2. **No panics in runtime paths.** No `.unwrap()`, `.expect()`, `panic!`, unchecked indexing, or
+   `unreachable!` outside `#[cfg(test)]`. Use `Result` + `thiserror`/`anyhow`.
+3. **`unsafe` and raw syscalls live only in `src/sandbox/linux.rs` and `src/sandbox/macos.rs`.**
+   Every `unsafe` block carries a `// SAFETY:` comment.
+4. **Deny always wins.** The built-in deny/protect lists (`config::BUILTIN_DENY`,
+   `config::BUILTIN_PROTECT`, `config::BUILTIN_DENY_PATTERNS`) can be extended by config but never
+   removed or overridden. An explicit allow of a denied path is dropped, not honoured.
+5. **Local `.airlock.toml` is untrusted input** (it ships with cloned repos and the agent can edit
+   files). It is only applied after the user trusts its exact contents (stored under
+   `~/.config/airlock/trusted/`), and it is write-protected inside the sandbox.
+6. **Secrets don't leak via side channels:** the child env is scrubbed (`SSH_AUTH_SOCK`, cloud
+   tokens, …), Linux blocks `socket(AF_UNIX)` by default (ssh-agent, gpg-agent, D-Bus keyrings),
+   `TIOCSTI`/`TIOCLINUX` are blocked (terminal keystroke injection), the child gets a private
+   `TMPDIR`.
+7. **Never widen the policy silently.** Anything that grants more access (local config, PATH-derived
+   grants, agent state dirs) is visible in `--dry-run` output.
+
+## Known limitations (M1)
+
+- Network is not domain-filtered yet (M2). Default is unrestricted, with a warning.
+- Linux: seccomp filter does not cover the x32 syscall ABI (disabled on mainstream distro kernels).
+- Linux: `RLIMIT_NPROC` is per-user, not per-sandbox.
+- Linux: rename-over (atomic save) of files directly in a split directory fails, e.g. `~/.Codex.json`.
+- macOS: Seatbelt (`sandbox-exec`) is deprecated by Apple but still the only unprivileged option.
+  Keychain mach services are blocked unless the agent needs them (`Codex`) or config enables them —
+  when allowed, anything stored in the login keychain via `/usr/bin/security` (e.g. `gh` tokens) is reachable.
+
+## Conventions
+
+- Rust 2021, MSRV = toolchain in use (1.95). `cargo fmt` + `cargo clippy -D warnings` clean.
+- Platform-independent logic stays out of `cfg` blocks so it is unit-testable on Windows.
+- Tests that touch the real sandbox go in `tests/sandbox.rs` and use a fake `$HOME` in a temp dir —
+  never read or write the developer's real `~/.ssh` etc.

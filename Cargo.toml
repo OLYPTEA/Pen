@@ -1,0 +1,34 @@
+[package]
+name = "airlock"
+version = "0.1.0"
+edition = "2021"
+description = "Fail-closed OS-native sandbox for autonomous CLI coding agents"
+license = "MIT OR Apache-2.0"
+rust-version = "1.80"
+
+[[bin]]
+name = "airlock"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+tempfile = "3"
+thiserror = "2"
+toml = "0.8"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+nix = { version = "0.29", features = ["signal", "resource", "process"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+landlock = "0.4"
+seccompiler = "0.5"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

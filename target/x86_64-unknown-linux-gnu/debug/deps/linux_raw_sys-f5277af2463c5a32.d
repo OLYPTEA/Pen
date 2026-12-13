@@ -1,0 +1,10 @@
+C:\Users\minec\Documents\Pen\target\x86_64-unknown-linux-gnu\debug\deps\linux_raw_sys-f5277af2463c5a32.d: C:\Users\minec\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\linux-raw-sys-0.12.1\src\lib.rs C:\Users\minec\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\linux-raw-sys-0.12.1\src\elf.rs C:\Users\minec\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\linux-raw-sys-0.12.1\src\x86_64\auxvec.rs C:\Users\minec\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\linux-raw-sys-0.12.1\src\x86_64\errno.rs C:\Users\minec\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\linux-raw-sys-0.12.1\src\x86_64\general.rs C:\Users\minec\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\linux-raw-sys-0.12.1\src\x86_64\ioctl.rs
+
+C:\Users\minec\Documents\Pen\target\x86_64-unknown-linux-gnu\debug\deps\liblinux_raw_sys-f5277af2463c5a32.rmeta: C:\Users\minec\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\linux-raw-sys-0.12.1\src\lib.rs C:\Users\minec\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\linux-raw-sys-0.12.1\src\elf.rs C:\Users\minec\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\linux-raw-sys-0.12.1\src\x86_64\auxvec.rs C:\Users\minec\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\linux-raw-sys-0.12.1\src\x86_64\errno.rs C:\Users\minec\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\linux-raw-sys-0.12.1\src\x86_64\general.rs C:\Users\minec\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\linux-raw-sys-0.12.1\src\x86_64\ioctl.rs
+
+C:\Users\minec\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\linux-raw-sys-0.12.1\src\lib.rs:
+C:\Users\minec\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\linux-raw-sys-0.12.1\src\elf.rs:
+C:\Users\minec\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\linux-raw-sys-0.12.1\src\x86_64\auxvec.rs:
+C:\Users\minec\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\linux-raw-sys-0.12.1\src\x86_64\errno.rs:
+C:\Users\minec\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\linux-raw-sys-0.12.1\src\x86_64\general.rs:
+C:\Users\minec\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\linux-raw-sys-0.12.1\src\x86_64\ioctl.rs:

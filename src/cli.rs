@@ -1,0 +1,101 @@
+//! Command-line interface.
+
+use std::ffi::OsString;
+use std::path::PathBuf;
+
+use clap::Parser;
+
+/// Run an autonomous coding agent (or any command) inside a fail-closed, OS-native sandbox.
+///
+/// Examples:
+///   airlock claude
+///   airlock --no-net -- codex exec "fix the tests"
+///   airlock --dry-run gemini
+#[derive(Debug, Parser)]
+#[command(name = "airlock", version, verbatim_doc_comment)]
+pub struct Cli {
+    /// Print the resolved sandbox policy and exit without running anything.
+    #[arg(long)]
+    pub dry_run: bool,
+
+    /// Allow an extra outbound domain (repeatable). Enforced once the M2 proxy lands.
+    #[arg(long = "allow-domain", value_name = "DOMAIN")]
+    pub allow_domains: Vec<String>,
+
+    /// Block all network access for the sandboxed command.
+    #[arg(long)]
+    pub no_net: bool,
+
+    /// Write a starter `.airlock.toml` for this project, trust it, and exit.
+    #[arg(long, conflicts_with_all = ["command", "dry_run"])]
+    pub init: bool,
+
+    /// If the host cannot enforce the sandbox, run the command UNSANDBOXED instead of aborting.
+    #[arg(long)]
+    pub unsafe_fallback: bool,
+
+    /// Grant extra read-only access to PATH (repeatable).
+    #[arg(long = "allow-read", value_name = "PATH")]
+    pub allow_read: Vec<PathBuf>,
+
+    /// Grant extra read-write access to PATH (repeatable).
+    #[arg(long = "allow-write", value_name = "PATH")]
+    pub allow_write: Vec<PathBuf>,
+
+    /// Project directory to sandbox around (default: current directory).
+    #[arg(long, value_name = "DIR")]
+    pub project_dir: Option<PathBuf>,
+
+    /// Skip the project's `.airlock.toml` instead of asking whether to trust it.
+    #[arg(long)]
+    pub ignore_local_config: bool,
+
+    /// Print more detail about the resolved policy before running.
+    #[arg(short, long)]
+    pub verbose: bool,
+
+    /// The command to run, followed by its arguments.
+    #[arg(
+        value_name = "COMMAND",
+        required_unless_present = "init",
+        trailing_var_arg = true,
+        num_args = 1..
+    )]
+    pub command: Vec<OsString>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<Cli, clap::Error> {
+        Cli::try_parse_from(std::iter::once("airlock").chain(args.iter().copied()))
+    }
+
+    #[test]
+    fn agent_flags_after_command_belong_to_the_agent() {
+        let cli = parse(&["--no-net", "claude", "--resume", "-v"]).unwrap();
+        assert!(cli.no_net);
+        assert!(!cli.verbose);
+        assert_eq!(cli.command, ["claude", "--resume", "-v"]);
+    }
+
+    #[test]
+    fn double_dash_separator_is_accepted() {
+        let cli = parse(&["--allow-domain", "example.com", "--", "codex", "exec", "x"]).unwrap();
+        assert_eq!(cli.allow_domains, ["example.com"]);
+        assert_eq!(cli.command, ["codex", "exec", "x"]);
+    }
+
+    #[test]
+    fn command_is_required_unless_init() {
+        assert!(parse(&[]).is_err());
+        assert!(parse(&["--init"]).unwrap().init);
+        assert!(parse(&["--init", "claude"]).is_err());
+    }
+
+    #[test]
+    fn misspelled_airlock_flag_is_an_error_not_a_command() {
+        assert!(parse(&["--dryrun", "claude"]).is_err());
+    }
+}

@@ -1,0 +1,41 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        # ubuntu-24.04 kernels ship Landlock enabled; macos runs the Seatbelt backend;
+        # windows has no backend and only runs the platform-independent unit tests.
+        os: [ubuntu-24.04, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - name: Landlock status
+        if: runner.os == 'Linux'
+        run: cat /sys/kernel/security/lsm || true
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test -- --nocapture
+
+  cross-check:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-gnu, x86_64-unknown-linux-musl
+      - run: cargo check --all-targets --target aarch64-unknown-linux-gnu
+      - run: sudo apt-get install -y musl-tools && cargo build --release --target x86_64-unknown-linux-musl
+      - run: ls -l target/x86_64-unknown-linux-musl/release/airlock
