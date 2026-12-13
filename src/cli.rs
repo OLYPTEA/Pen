@@ -5,6 +5,8 @@ use std::path::PathBuf;
 
 use clap::{Parser, ValueEnum};
 
+use crate::config::NetMode;
+
 /// What to do with the staging workspace when the command exits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum OnExit {
@@ -44,13 +46,17 @@ pub struct Cli {
     #[arg(long)]
     pub discard_pending: bool,
 
-    /// Allow an extra outbound domain (repeatable). Enforced once the M2 proxy lands.
+    /// Allow an extra outbound domain through the proxy (repeatable; `*.example.com` allowed).
     #[arg(long = "allow-domain", value_name = "DOMAIN")]
     pub allow_domains: Vec<String>,
 
-    /// Block all network access for the sandboxed command.
-    #[arg(long)]
+    /// Block all network access for the sandboxed command (same as `--net none`).
+    #[arg(long, conflicts_with = "net")]
     pub no_net: bool,
+
+    /// Network mode: `proxied` (only allow-listed domains; default), `none`, or `unrestricted`.
+    #[arg(long, value_enum, value_name = "MODE")]
+    pub net: Option<NetMode>,
 
     /// Write a starter `.airlock.toml` for this project, trust it, and exit.
     #[arg(long, conflicts_with_all = ["command", "dry_run"])]

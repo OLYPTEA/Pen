@@ -6,6 +6,7 @@ use std::io::{self, BufRead as _, Write as _};
 use std::path::{Path, PathBuf};
 
 use crate::detector::Detection;
+use crate::proxy::AuditRecord;
 use crate::sandbox::{NetworkMode, SandboxPolicy};
 use crate::workspace::{Change, ChangeKind, EntryKind, Workspace};
 
@@ -42,13 +43,75 @@ fn join_paths(paths: &[PathBuf], home: &Path) -> String {
 }
 
 fn network_line(policy: &SandboxPolicy) -> String {
-    match policy.network.mode {
-        NetworkMode::Blocked => "BLOCKED (--no-net)".to_string(),
+    let net = &policy.network;
+    match net.mode {
+        NetworkMode::Blocked => "BLOCKED (--net none)".to_string(),
         NetworkMode::Unrestricted => {
-            "UNRESTRICTED - domain filtering is not implemented yet (Milestone 2); use --no-net to block"
-                .to_string()
+            "UNRESTRICTED (--net unrestricted): any host is reachable".to_string()
+        }
+        NetworkMode::Proxied { port } => {
+            let ports = net
+                .allowed_ports
+                .as_ref()
+                .map(|p| p.iter().map(u16::to_string).collect::<Vec<_>>().join("/"))
+                .unwrap_or_else(|| "any".into());
+            let listen = if port == 0 {
+                "port chosen at run time".to_string()
+            } else {
+                format!("127.0.0.1:{port}")
+            };
+            format!(
+                "filtered by proxy ({listen}): {} allowed domain(s), ports {ports}{}",
+                net.allowed_domains.len(),
+                if net.local_ports.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        "; direct local ports {}",
+                        net.local_ports
+                            .iter()
+                            .map(u16::to_string)
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    )
+                }
+            )
         }
     }
+}
+
+/// Post-run network audit from the proxy (stderr).
+pub fn network_summary(audit: &[AuditRecord]) -> String {
+    let mut out = String::new();
+    let fmt = |records: &[&AuditRecord]| {
+        records
+            .iter()
+            .map(|r| format!("{} ({})", sanitize(&r.host), r.count))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let (allowed, blocked): (Vec<&AuditRecord>, Vec<&AuditRecord>) =
+        audit.iter().partition(|r| r.allowed);
+    if !allowed.is_empty() {
+        let _ = writeln!(out, "airlock: network allowed: {}", fmt(&allowed));
+    }
+    if !blocked.is_empty() {
+        let _ = writeln!(out, "airlock: network BLOCKED:");
+        for r in &blocked {
+            let _ = writeln!(
+                out,
+                "  {} x{}  ({})",
+                sanitize(&r.host),
+                r.count,
+                sanitize(&r.reason)
+            );
+        }
+        let _ = writeln!(
+            out,
+            "airlock: if a blocked host is legitimate, re-run with --allow-domain <host>"
+        );
+    }
+    out
 }
 
 pub struct BannerInput<'a> {
@@ -190,7 +253,7 @@ pub fn dry_run_report(
     let _ = writeln!(out, "\nNetwork: {}", network_line(p));
     let _ = writeln!(
         out,
-        "Allowed domains (M2): {}",
+        "Allowed domains: {}",
         p.network.allowed_domains.join(", ")
     );
     let _ = writeln!(

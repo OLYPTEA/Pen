@@ -207,12 +207,26 @@ pub fn generate_profile(policy: &SandboxPolicy) -> Result<SeatbeltProfile, Sandb
     t.push_str(
         "(allow network-outbound (remote unix-socket (path-literal \"/private/var/run/mDNSResponder\")))\n",
     );
-    if policy.network.mode == NetworkMode::Unrestricted {
-        t.push_str(
+    match policy.network.mode {
+        NetworkMode::Unrestricted => t.push_str(
             "(allow network-outbound (remote ip \"*:*\"))\n\
              (allow network-inbound (local ip \"*:*\"))\n\
              (allow network-bind (local ip \"*:*\"))\n",
-        );
+        ),
+        NetworkMode::Proxied { port } => {
+            if port == 0 {
+                return Err(SandboxError::Setup("proxy port was never assigned".into()));
+            }
+            // Ports are integers, so interpolating them cannot inject SBPL.
+            for p in std::iter::once(port).chain(policy.network.local_ports.iter().copied()) {
+                let _ = writeln!(t, "(allow network-outbound (remote ip \"localhost:{p}\"))");
+            }
+            t.push_str(
+                "(allow network-bind (local ip \"localhost:*\"))\n\
+                 (allow network-inbound (local ip \"localhost:*\"))\n",
+            );
+        }
+        NetworkMode::Blocked => {}
     }
     if policy.allow_unix_sockets {
         t.push_str(
@@ -451,6 +465,20 @@ mod tests {
         let prof = generate_profile(&p).unwrap();
         assert!(!prof.text.contains("com.apple.SecurityServer"));
         assert!(!prof.text.contains("(remote ip"));
+    }
+
+    #[test]
+    fn proxied_mode_only_reaches_the_proxy() {
+        let mut p = policy();
+        p.network.mode = NetworkMode::Proxied { port: 41234 };
+        p.network.local_ports = vec![3000];
+        let prof = generate_profile(&p).unwrap();
+        assert!(prof.text.contains("(remote ip \"localhost:41234\")"));
+        assert!(prof.text.contains("(remote ip \"localhost:3000\")"));
+        assert!(!prof.text.contains("(remote ip \"*:*\")"));
+
+        p.network.mode = NetworkMode::Proxied { port: 0 };
+        assert!(generate_profile(&p).is_err());
     }
 
     #[test]

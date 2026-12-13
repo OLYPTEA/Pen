@@ -347,8 +347,8 @@ fn no_net_blocks_sockets() {
         .unwrap();
     assert_access_denied(&blocked, "unused-sentinel");
 
-    // Without --no-net the same attempt reaches the network stack (and is refused by the port).
-    let open = airlock_cmd(&fx, &[], "/bin/bash", script).output().unwrap();
+    // With --net unrestricted the same attempt reaches the network stack (refused by the port).
+    let open = airlock_cmd(&fx, &["--net", "unrestricted"], "/bin/bash", script).output().unwrap();
     assert_sandboxed(&open);
     let stderr = text(&open.stderr);
     assert!(
@@ -519,4 +519,64 @@ fn tx_exit_code_is_kept_after_review() {
     let fx = fixture();
     let out = airlock_tx(&fx, &["--on-exit", "discard"], "echo x > y.txt; exit 3");
     assert_eq!(out.status.code(), Some(3));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Domain-filtering proxy (default network mode)
+// ---------------------------------------------------------------------------------------------
+
+fn have(tool: &str) -> bool {
+    std::path::Path::new(tool).exists()
+}
+
+#[test]
+fn proxied_mode_blocks_direct_tcp_and_udp() {
+    let fx = fixture();
+    if !have("/bin/bash") {
+        eprintln!("skipping: /bin/bash not available");
+        return;
+    }
+    // A client that ignores the proxy variables cannot open its own connections.
+    let tcp = airlock_cmd(&fx, &[], "/bin/bash", "exec 3<>/dev/tcp/1.1.1.1/443")
+        .output()
+        .unwrap();
+    assert_access_denied(&tcp, "unused-sentinel");
+    let udp = airlock_cmd(&fx, &[], "/bin/bash", "echo x > /dev/udp/1.1.1.1/53")
+        .output()
+        .unwrap();
+    assert_access_denied(&udp, "unused-sentinel");
+}
+
+#[test]
+fn proxy_env_points_at_the_proxy() {
+    let fx = fixture();
+    let out = airlock(&fx, &[], "echo \"[$HTTPS_PROXY][$https_proxy][$NO_PROXY]\"");
+    assert_sandboxed(&out);
+    let stdout = text(&out.stdout);
+    assert!(
+        stdout.starts_with("[http://127.0.0.1:") && stdout.contains("][localhost,127.0.0.1,::1]"),
+        "{stdout}"
+    );
+}
+
+#[test]
+fn proxy_allows_listed_domains_and_refuses_others() {
+    let fx = fixture();
+    if !have("/usr/bin/curl") {
+        eprintln!("skipping: curl not available");
+        return;
+    }
+    let curl = "/usr/bin/curl -sS -o /dev/null -w '%{http_code}' --max-time 20";
+    let out = airlock(
+        &fx,
+        &["--allow-domain", "example.com"],
+        &format!("{curl} https://example.com/; echo; {curl} https://example.org/"),
+    );
+    assert_sandboxed(&out);
+    let stdout = text(&out.stdout);
+    let stderr = text(&out.stderr);
+    assert!(stdout.starts_with("200"), "allowed domain failed:\n{stdout}\n{stderr}");
+    assert!(stderr.contains("403"), "refused domain not reported by curl:\n{stderr}");
+    assert!(stderr.contains("network allowed: example.com (1)"), "{stderr}");
+    assert!(stderr.contains("example.org x1"), "{stderr}");
 }

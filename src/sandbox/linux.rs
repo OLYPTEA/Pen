@@ -379,7 +379,7 @@ mod enforce {
     use std::process::Command;
 
     use landlock::{
-        Access, AccessFs, AccessNet, BitFlags, CompatLevel, Compatible, LandlockStatus,
+        Access, AccessFs, AccessNet, BitFlags, CompatLevel, Compatible, LandlockStatus, NetPort,
         PathBeneath, PathFd, Ruleset, RulesetAttr, RulesetCreatedAttr, RulesetStatus, Scope, ABI,
     };
     use nix::sys::resource::{getrlimit, setrlimit, Resource};
@@ -429,6 +429,13 @@ mod enforce {
             }
             if !policy.allow_unix_sockets && abi < 9 {
                 notes.push("Unix sockets blocked via seccomp (ABI < 9)".into());
+            }
+            if matches!(policy.network.mode, NetworkMode::Proxied { .. }) && abi < 4 {
+                return Err(SandboxError::Unsupported(format!(
+                    "Landlock ABI v{abi} cannot restrict TCP connections (needs v4, Linux 6.7), so \
+                     domain filtering cannot be enforced; use --net none, or --net unrestricted \
+                     to accept unfiltered network access"
+                )));
             }
             Ok(notes)
         }
@@ -555,11 +562,23 @@ mod enforce {
             .set_compatibility(CompatLevel::BestEffort)
             .handle_access(handled)
             .map_err(ll_err)?;
-        if policy.network.mode == NetworkMode::Blocked {
-            // No port rules: all TCP bind/connect denied (seccomp also blocks IP sockets).
-            ruleset = ruleset
-                .handle_access(AccessNet::from_all(TARGET_ABI))
-                .map_err(ll_err)?;
+        match policy.network.mode {
+            NetworkMode::Blocked => {
+                // No port rules: all TCP bind/connect denied (seccomp also blocks IP sockets).
+                ruleset = ruleset
+                    .handle_access(AccessNet::from_all(TARGET_ABI))
+                    .map_err(ll_err)?;
+            }
+            NetworkMode::Proxied { .. } => {
+                // Outbound TCP only to the proxy (rule below). Mandatory: without it the
+                // allowlist would be advisory. Binding stays free for local dev servers.
+                ruleset = ruleset
+                    .set_compatibility(CompatLevel::HardRequirement)
+                    .handle_access(AccessNet::ConnectTcp)
+                    .map_err(ll_err)?
+                    .set_compatibility(CompatLevel::BestEffort);
+            }
+            NetworkMode::Unrestricted => {}
         }
         let scopes: BitFlags<Scope> = if policy.allow_unix_sockets {
             Scope::Signal.into()
@@ -590,6 +609,17 @@ mod enforce {
             created = created
                 .add_rule(PathBeneath::new(fd, access))
                 .map_err(ll_err)?;
+        }
+
+        if let NetworkMode::Proxied { port } = policy.network.mode {
+            if port == 0 {
+                return Err(SandboxError::Setup("proxy port was never assigned".into()));
+            }
+            for p in std::iter::once(port).chain(policy.network.local_ports.iter().copied()) {
+                created = created
+                    .add_rule(NetPort::new(p, AccessNet::ConnectTcp))
+                    .map_err(ll_err)?;
+            }
         }
 
         let status = created.restrict_self().map_err(ll_err)?;
@@ -684,10 +714,26 @@ mod enforce {
             .iter()
             .map(|&f| arg_cond(0, SeccompCmpOp::Ne, u64::from(f.unsigned_abs())))
             .collect::<Result<Vec<_>, _>>()?;
-        rules.insert(
-            libc::SYS_socket,
-            vec![SeccompRule::new(not_allowed).map_err(sc_err)?],
-        );
+        let mut socket_rules = vec![SeccompRule::new(not_allowed).map_err(sc_err)?];
+        if matches!(policy.network.mode, NetworkMode::Proxied { .. }) {
+            // No UDP: DNS and QUIC would bypass the proxy. Clients send host names to the proxy,
+            // so they do not need to resolve anything themselves.
+            const SOCK_TYPE_MASK: u64 = 0xf;
+            for family in [libc::AF_INET, libc::AF_INET6] {
+                socket_rules.push(
+                    SeccompRule::new(vec![
+                        arg_cond(0, SeccompCmpOp::Eq, u64::from(family.unsigned_abs()))?,
+                        arg_cond(
+                            1,
+                            SeccompCmpOp::MaskedEq(SOCK_TYPE_MASK),
+                            u64::from(libc::SOCK_DGRAM.unsigned_abs()),
+                        )?,
+                    ])
+                    .map_err(sc_err)?,
+                );
+            }
+        }
+        rules.insert(libc::SYS_socket, socket_rules);
 
         let filter = SeccompFilter::new(
             rules,

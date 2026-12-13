@@ -36,7 +36,8 @@ use clap::Parser as _;
 use crate::cli::{Cli, OnExit};
 use crate::config::{ConfigFile, TrustStore, GLOBAL_CONFIG_FILE, LOCAL_CONFIG_FILE};
 use crate::policy::PolicyInput;
-use crate::sandbox::{LaunchSpec, EXIT_AIRLOCK_ERROR};
+use crate::proxy::{Proxy, ProxyConfig};
+use crate::sandbox::{LaunchSpec, NetworkMode, EXIT_AIRLOCK_ERROR};
 use crate::ui::Review;
 use crate::workspace::Workspace;
 
@@ -130,7 +131,7 @@ fn run(cli: Cli) -> anyhow::Result<i32> {
         create_missing: !cli.dry_run,
     })?;
     let mut policy = resolved.policy;
-    let (env, scrubbed) =
+    let (mut env, scrubbed) =
         policy::build_env(std::env::vars_os(), &config.env, &detection, &temp_dir);
 
     let backend = sandbox::host_backend();
@@ -169,8 +170,13 @@ fn run(cli: Cli) -> anyhow::Result<i32> {
             verbose: cli.verbose,
             workspace: workspace_plan,
         };
+        // The proxy port is only known at run time; show the plan with a placeholder.
+        let mut shown = policy.clone();
+        if let NetworkMode::Proxied { port: 0 } = shown.network.mode {
+            shown.network.mode = NetworkMode::Proxied { port: u16::MAX };
+        }
         let plan = match &backend {
-            Some(b) => b.describe(&policy).map_err(|e| e.to_string()),
+            Some(b) => b.describe(&shown).map_err(|e| e.to_string()),
             None => Err(format!("no sandbox backend for {}", std::env::consts::OS)),
         };
         print!("{}", ui::dry_run_report(&banner, plan, &local_status));
@@ -200,6 +206,22 @@ fn run(cli: Cli) -> anyhow::Result<i32> {
              Pass --unsafe-fallback to run without a sandbox",
             std::env::consts::OS
         ),
+    };
+
+    // Domain filtering: the sandbox only lets the command reach this proxy.
+    let proxy = match policy.network.mode {
+        NetworkMode::Proxied { .. } => {
+            let proxy = Proxy::start(ProxyConfig {
+                allowed_domains: policy.network.allowed_domains.clone(),
+                allowed_ports: policy.network.allowed_ports.clone(),
+                allow_private: policy.network.allow_private,
+            })
+            .context("cannot start the domain-filtering proxy")?;
+            policy.network.mode = NetworkMode::Proxied { port: proxy.port };
+            policy::set_proxy_env(&mut env, &proxy.url());
+            Some(proxy)
+        }
+        NetworkMode::Blocked | NetworkMode::Unrestricted => None,
     };
 
     // Transactional mode: the command works on a staging copy that never contains denied files.
@@ -279,6 +301,9 @@ fn run(cli: Cli) -> anyhow::Result<i32> {
     };
     // Best effort: files the command made undeletable are left behind in the temp dir.
     let _ = session_tmp.close();
+    if let Some(proxy) = proxy {
+        eprint!("{}", ui::network_summary(&proxy.stop()));
+    }
     if let Some(ws) = workspace {
         finish_workspace(ws, cli.on_exit, code)?;
     }

@@ -15,8 +15,8 @@ use thiserror::Error;
 
 use crate::cli::Cli;
 use crate::config::{
-    self, glob_match, ConfigFile, PathSpec, BUILTIN_DENY, BUILTIN_DENY_PATTERNS, BUILTIN_ENV_SCRUB,
-    BUILTIN_PROTECT, DEFAULT_MAX_PROCESSES,
+    self, glob_match, ConfigFile, NetMode, PathSpec, BUILTIN_DENY, BUILTIN_DENY_PATTERNS,
+    BUILTIN_ENV_SCRUB, BUILTIN_PROTECT, DEFAULT_MAX_PROCESSES,
 };
 use crate::detector::{Detection, PathReq};
 use crate::sandbox::{NetworkMode, NetworkPolicy, ResourceLimits, SandboxPolicy};
@@ -444,7 +444,17 @@ pub fn resolve(inp: &PolicyInput<'_>) -> Result<Resolved, PolicyError> {
     for d in domain_sources {
         domains.insert(config::normalize_domain(&d).ok_or(PolicyError::InvalidDomain(d))?);
     }
-    let no_net = inp.cli.no_net || inp.config.network.no_net == Some(true);
+    // Precedence: --no-net > --net > config no_net > config mode > proxied.
+    let net = &inp.config.network;
+    let net_mode = if inp.cli.no_net {
+        NetMode::None
+    } else if let Some(mode) = inp.cli.net {
+        mode
+    } else if net.no_net == Some(true) {
+        NetMode::None
+    } else {
+        net.mode.unwrap_or(NetMode::Proxied)
+    };
 
     let mb = |v: Option<u64>, name: &'static str| -> Result<Option<u64>, PolicyError> {
         v.map(|mb| {
@@ -479,16 +489,48 @@ pub fn resolve(inp: &PolicyInput<'_>) -> Result<Resolved, PolicyError> {
             .allow_keychain
             .unwrap_or_else(|| inp.detection.agent.is_some_and(|a| a.needs_keychain())),
         network: NetworkPolicy {
-            mode: if no_net {
-                NetworkMode::Blocked
-            } else {
-                NetworkMode::Unrestricted
-            },
             allowed_domains: domains.into_iter().collect(),
+            allowed_ports: Some(
+                net.allowed_ports
+                    .clone()
+                    .unwrap_or_else(|| DEFAULT_PROXY_PORTS.to_vec()),
+            ),
+            local_ports: net.local_ports.clone(),
+            allow_private: net.allow_private.unwrap_or(false),
+            mode: match net_mode {
+                NetMode::None => NetworkMode::Blocked,
+                NetMode::Unrestricted => NetworkMode::Unrestricted,
+                // The port is filled in once the proxy is listening.
+                NetMode::Proxied => NetworkMode::Proxied { port: 0 },
+            },
         },
         limits,
     };
     Ok(Resolved { policy, notes })
+}
+
+/// Destination ports the proxy allows unless configured otherwise.
+pub const DEFAULT_PROXY_PORTS: &[u16] = &[80, 443];
+
+/// Variables every proxy-aware client honours, pointed at Airlock's proxy. `NO_PROXY` keeps
+/// loopback direct (still subject to the sandbox's port rules).
+pub fn set_proxy_env(env: &mut Vec<(OsString, OsString)>, proxy_url: &str) {
+    const KEYS: &[&str] = &["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"];
+    env.retain(|(k, _)| {
+        k.to_str().map_or(true, |k| {
+            !KEYS.iter().any(|key| key.eq_ignore_ascii_case(k))
+        })
+    });
+    for key in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"] {
+        env.push((key.into(), proxy_url.into()));
+        env.push((key.to_ascii_lowercase().into(), proxy_url.into()));
+    }
+    let no_proxy = "localhost,127.0.0.1,::1";
+    env.push(("NO_PROXY".into(), no_proxy.into()));
+    env.push(("no_proxy".into(), no_proxy.into()));
+    // Node's built-in fetch ignores *_PROXY unless asked (Node >= 22.21 / 24).
+    env.retain(|(k, _)| k != "NODE_USE_ENV_PROXY");
+    env.push(("NODE_USE_ENV_PROXY".into(), "1".into()));
 }
 
 fn parse_spec(spec: &str) -> Result<PathSpec, PolicyError> {
@@ -647,7 +689,11 @@ mod tests {
         assert!(p.protect.contains(&fx.project.join(".git/config")));
         assert!(p.protect.contains(&fx.project.join(".airlock.toml")));
         assert!(p.protect.contains(&fx.config_dir));
-        assert_eq!(p.network.mode, NetworkMode::Unrestricted);
+        assert_eq!(p.network.mode, NetworkMode::Proxied { port: 0 });
+        assert_eq!(
+            p.network.allowed_ports.as_deref(),
+            Some(DEFAULT_PROXY_PORTS)
+        );
         assert_eq!(p.limits.max_processes, Some(DEFAULT_MAX_PROCESSES));
     }
 
@@ -771,6 +817,53 @@ mod tests {
             .network
             .allowed_domains
             .contains(&"api.openai.com".to_string()));
+    }
+
+    #[test]
+    fn network_mode_precedence() {
+        let fx = fixture();
+        let det = Detection::default();
+        let mut cfg = ConfigFile::default();
+        cfg.network.mode = Some(NetMode::Unrestricted);
+        let mode = |cfg: &ConfigFile, args: &[&str]| {
+            run(&fx, cfg, &cli(args), &det, false)
+                .unwrap()
+                .policy
+                .network
+                .mode
+        };
+        assert_eq!(mode(&cfg, &[]), NetworkMode::Unrestricted);
+        assert_eq!(
+            mode(&cfg, &["--net", "proxied"]),
+            NetworkMode::Proxied { port: 0 }
+        );
+        assert_eq!(mode(&cfg, &["--no-net"]), NetworkMode::Blocked);
+        cfg.network.no_net = Some(true);
+        assert_eq!(mode(&cfg, &[]), NetworkMode::Blocked);
+        assert_eq!(
+            mode(&ConfigFile::default(), &[]),
+            NetworkMode::Proxied { port: 0 }
+        );
+    }
+
+    #[test]
+    fn proxy_env_replaces_existing_settings() {
+        let mut env: Vec<(OsString, OsString)> = vec![
+            ("https_proxy".into(), "http://corp:3128".into()),
+            ("NO_PROXY".into(), "*".into()),
+            ("PATH".into(), "/bin".into()),
+        ];
+        set_proxy_env(&mut env, "http://127.0.0.1:9");
+        let get = |k: &str| {
+            env.iter()
+                .filter(|(key, _)| key == k)
+                .map(|(_, v)| v.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(get("https_proxy"), ["http://127.0.0.1:9"]);
+        assert_eq!(get("HTTPS_PROXY"), ["http://127.0.0.1:9"]);
+        assert_eq!(get("NO_PROXY"), ["localhost,127.0.0.1,::1"]);
+        assert_eq!(get("PATH"), ["/bin"]);
     }
 
     #[test]

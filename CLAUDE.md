@@ -13,11 +13,11 @@ airlock [FLAGS] [--] <COMMAND> [ARGS...]
 |-----------|-------|-------|
 | M1 | CLI, ecosystem detection, config merge + trust, filesystem sandbox (Landlock / Seatbelt), seccomp + rlimits, env scrubbing | implemented |
 | M2a | Transactional workspace (`workspace.rs`): staging copy, diff, conflict-checked apply with rollback, `[A]pply / [D]iff / [R]ollback / [K]eep` prompt | implemented |
-| M2b | Embedded domain-filtering HTTP/CONNECT proxy (`proxy.rs`) | in progress |
-| M2c | Network audit in the post-run summary | not started |
+| M2b | Domain-filtering HTTP/CONNECT proxy (`proxy.rs`), kernel-enforced (Landlock `ConnectTcp` / Seatbelt), no UDP | implemented |
+| M2c | Network audit in the post-run summary | implemented |
 
-Until M2 lands, network is **not** domain-filtered: it is either unrestricted (default,
-with a loud warning) or fully blocked (`--no-net`).
+Network modes (`--net`): `proxied` (default: only allow-listed domains, through the embedded
+proxy), `none` (`--no-net`), `unrestricted`.
 
 ## Build, check, test
 
@@ -52,7 +52,8 @@ sandbox/linux.rs   Landlock rule planner (pure, testable anywhere) + enforcement
                    rejected on x86_64), setrlimit, self-exec trampoline
 sandbox/macos.rs   Seatbelt profile generator (pure, testable anywhere) + sandbox-exec launcher (cfg macos)
 ui.rs              pre-run banner, dry-run report, post-run summary and review prompt
-proxy.rs           M2b placeholder
+proxy.rs           127.0.0.1 HTTP/CONNECT proxy (std::net + threads): domain + port allowlist,
+                   refuses private/loopback resolutions, per-host audit for the summary
 workspace.rs       staging copy (std::fs::copy = clonefile/reflink where available), baseline,
                    change detection, apply (conflicts skipped, backups, rollback), diffs
 ```
@@ -104,7 +105,7 @@ project dir is the staging copy, which never contains denied files and is not sp
 ## Security invariants — do not break
 
 1. **Fail-closed.** If sandbox setup fails, or the host cannot enforce the requested policy
-   (no Landlock, `--no-net` without a way to enforce it, unsupported OS), abort with a diagnostic
+   (no Landlock, proxied network on Landlock ABI < 4, unsupported OS), abort with a diagnostic
    and exit code 125. Only `--unsafe-fallback` may run the command unsandboxed, and it must print a
    loud warning.
 2. **No panics in runtime paths.** No `.unwrap()`, `.expect()`, `panic!`, unchecked indexing, or
@@ -126,7 +127,12 @@ project dir is the staging copy, which never contains denied files and is not sp
 
 ## Known limitations (M1)
 
-- Network is not domain-filtered yet (M2). Default is unrestricted, with a warning.
+- Proxied mode needs Landlock ABI >= 4 (Linux 6.7) to block direct TCP; on older kernels the
+  user must choose `--net none` or `--net unrestricted` (fail-closed otherwise). `local_ports`
+  are matched by port only, so those ports are reachable on any host.
+- macOS proxied mode still allows the system DNS resolver (mDNSResponder), so DNS-based
+  exfiltration is possible there. Linux blocks UDP and the resolver sockets.
+- Clients that ignore `HTTPS_PROXY` fail to connect (by design) rather than bypass the filter.
 - Linux: `RLIMIT_NPROC` is per-user, not per-sandbox.
 - Linux: rename-over (atomic save) of files directly in a split directory fails, e.g. `~/.claude.json`.
 - macOS: Seatbelt (`sandbox-exec`) is deprecated by Apple but still the only unprivileged option.

@@ -133,7 +133,28 @@ pub struct FilesystemConfig {
 #[serde(default, deny_unknown_fields)]
 pub struct NetworkConfig {
     pub allow_domains: Vec<String>,
+    /// Shorthand for `mode = "none"`.
     pub no_net: Option<bool>,
+    pub mode: Option<NetMode>,
+    /// Destination ports the proxy allows (default 80 and 443).
+    pub allowed_ports: Option<Vec<u16>>,
+    /// Local TCP ports the command may connect to directly (its own dev servers). Note: the
+    /// kernel filters by port only, so these ports are reachable on any host.
+    pub local_ports: Vec<u16>,
+    /// Let allowed domains resolve to private/loopback addresses (internal registries).
+    pub allow_private: Option<bool>,
+}
+
+/// How outbound network access is handled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum NetMode {
+    /// Only allow-listed domains, through Airlock's proxy (default).
+    Proxied,
+    /// No network at all.
+    None,
+    /// No network restriction.
+    Unrestricted,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -258,6 +279,14 @@ impl ConfigFile {
         union(&mut self.filesystem.protect, other.filesystem.protect);
         union(&mut self.network.allow_domains, other.network.allow_domains);
         self.network.no_net = other.network.no_net.or(self.network.no_net);
+        self.network.mode = other.network.mode.or(self.network.mode);
+        self.network.allowed_ports = other.network.allowed_ports.or(self.network.allowed_ports);
+        for port in other.network.local_ports {
+            if !self.network.local_ports.contains(&port) {
+                self.network.local_ports.push(port);
+            }
+        }
+        self.network.allow_private = other.network.allow_private.or(self.network.allow_private);
         union(&mut self.env.passthrough, other.env.passthrough);
         union(&mut self.env.scrub, other.env.scrub);
         self.limits.max_processes = other.limits.max_processes.or(self.limits.max_processes);
@@ -481,9 +510,12 @@ deny = []
 protect = []
 
 [network]
-# Extra domains to allow (enforced once the Milestone 2 proxy lands).
+# Extra domains to allow through the proxy ("example.com" or "*.example.com").
 allow_domains = []
-# no_net = true
+# mode = "proxied"        # or "none" / "unrestricted"
+# allowed_ports = [80, 443]
+# local_ports = [3000]    # dev servers the command may reach directly
+# allow_private = false   # let allowed domains resolve to private IPs
 
 [env]
 # Keep variables the built-in scrub list would remove, e.g. "AWS_PROFILE".

@@ -21,17 +21,26 @@ pub const EXIT_AIRLOCK_ERROR: u8 = 125;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum NetworkMode {
-    /// No network restriction (Milestone 1 default; domain filtering arrives with the M2 proxy).
+    /// TCP only to Airlock's proxy on 127.0.0.1:`port` (plus `local_ports`); no UDP.
+    /// `port` is 0 until the proxy is started.
+    Proxied { port: u16 },
+    /// No network restriction.
     Unrestricted,
     /// No IP sockets at all.
     Blocked,
 }
 
+/// Field order matters for TOML serialization (plain values before tables).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NetworkPolicy {
-    pub mode: NetworkMode,
-    /// Domains the M2 proxy will allow. Informational in M1.
+    /// Domains the proxy allows.
     pub allowed_domains: Vec<String>,
+    /// Destination ports the proxy allows (`None` = any).
+    pub allowed_ports: Option<Vec<u16>>,
+    /// Local TCP ports reachable directly in proxied mode.
+    pub local_ports: Vec<u16>,
+    pub allow_private: bool,
+    pub mode: NetworkMode,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -193,8 +202,11 @@ pub(crate) mod test_support {
             allow_unix_sockets: false,
             allow_keychain: false,
             network: NetworkPolicy {
-                mode: NetworkMode::Unrestricted,
                 allowed_domains: vec!["crates.io".into()],
+                allowed_ports: Some(vec![80, 443]),
+                local_ports: vec![],
+                allow_private: false,
+                mode: NetworkMode::Unrestricted,
             },
             limits: ResourceLimits {
                 max_processes: Some(4096),
@@ -211,9 +223,17 @@ mod tests {
 
     #[test]
     fn policy_roundtrips_through_toml() {
-        let p = test_support::policy(std::path::Path::new("/p"), std::path::Path::new("/t"));
-        let text = toml::to_string(&p).unwrap();
-        let back: SandboxPolicy = toml::from_str(&text).unwrap();
-        assert_eq!(p, back);
+        let mut p = test_support::policy(std::path::Path::new("/p"), std::path::Path::new("/t"));
+        for mode in [
+            NetworkMode::Unrestricted,
+            NetworkMode::Blocked,
+            NetworkMode::Proxied { port: 41234 },
+        ] {
+            p.network.mode = mode;
+            p.network.local_ports = vec![3000];
+            let text = toml::to_string(&p).unwrap();
+            let back: SandboxPolicy = toml::from_str(&text).unwrap();
+            assert_eq!(p, back, "{text}");
+        }
     }
 }
